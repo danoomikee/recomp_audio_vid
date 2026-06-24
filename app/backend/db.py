@@ -112,9 +112,46 @@ def _m1_align_models(db) -> None:
     langreg.seed(db)
 
 
+def _m2_documents(db) -> None:
+    """Phase 2: the editable unified word document (transcript == EDL).
+
+    Materialized from an align run as an ordered list of word + synthetic gap tokens.
+    Editing toggles `ignored` / adjusts timing; it never touches source media. `scene_id`
+    and `speaker_id` are reserved for Phase 3/4 fusion.
+    """
+    db.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS documents (
+            id            INTEGER PRIMARY KEY,
+            media_id      INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
+            source_run_id INTEGER,
+            created_at    TEXT NOT NULL,
+            UNIQUE(media_id)
+        );
+        CREATE TABLE IF NOT EXISTS tokens (
+            id          INTEGER PRIMARY KEY,
+            document_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+            idx         INTEGER NOT NULL,
+            kind        TEXT    NOT NULL,          -- 'word' | 'gap'
+            word        TEXT,
+            start_s     REAL,
+            end_s       REAL,
+            score       REAL,
+            segment_id  TEXT,
+            speaker_id  TEXT,
+            scene_id    INTEGER,
+            ignored     INTEGER NOT NULL DEFAULT 0,
+            edited      INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_tokens_doc ON tokens(document_id, idx);
+        """
+    )
+
+
 # Append-only. Each entry is (version, sql_or_callable).
 MIGRATIONS: list = [
     (1, _m1_align_models),
+    (2, _m2_documents),
 ]
 
 

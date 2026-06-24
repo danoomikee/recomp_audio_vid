@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
-from . import cache, db as dbmod, jobs, langreg, registry, settings
+from . import cache, db as dbmod, document, export, jobs, langreg, registry, settings
 
 
 def _now() -> str:
@@ -219,6 +219,95 @@ def edit_run(run_id: int, body: EditBody):
         raise HTTPException(404, "run not found")
     cache.add_override(db, run["media_id"], run["stage"], body.entity_type, body.entity_key, body.field, body.value)
     return {"run": _run_dict(run), "output": cache.inspected_output(db, run)}
+
+
+# --- editor document (transcript == EDL) --------------------------------------------
+
+class IgnoreBody(BaseModel):
+    ignored: bool
+
+
+class TokenEditBody(BaseModel):
+    word: str | None = None
+    start_s: float | None = None
+    end_s: float | None = None
+
+
+class FillerBody(BaseModel):
+    words: list[str] | None = None
+
+
+class ClampBody(BaseModel):
+    max_gap_s: float = 0.3
+
+
+def _require_doc(media_id: int):
+    db = dbmod.get_db()
+    doc = document.get_document(db, media_id)
+    if doc is None:
+        raise HTTPException(404, "no document — build it first")
+    return db, doc
+
+
+@app.post("/api/media/{media_id}/document/build")
+def build_document(media_id: int):
+    db = dbmod.get_db()
+    try:
+        document.build_document(db, media_id)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return document.get_document(db, media_id)
+
+
+@app.get("/api/media/{media_id}/document")
+def get_document(media_id: int):
+    _, doc = _require_doc(media_id)
+    return doc
+
+
+@app.get("/api/media/{media_id}/document/edl")
+def get_edl(media_id: int):
+    db, _ = _require_doc(media_id)
+    return {"edl": document.document_edl(db, media_id)}
+
+
+@app.post("/api/media/{media_id}/document/tokens/{token_id}/ignore")
+def ignore_token(media_id: int, token_id: int, body: IgnoreBody):
+    db, _ = _require_doc(media_id)
+    document.set_ignored(db, token_id, body.ignored)
+    return {"edl": document.document_edl(db, media_id)}
+
+
+@app.patch("/api/media/{media_id}/document/tokens/{token_id}")
+def patch_token(media_id: int, token_id: int, body: TokenEditBody):
+    db, _ = _require_doc(media_id)
+    document.edit_token(db, token_id, body.model_dump(exclude_none=True))
+    return {"ok": True}
+
+
+@app.post("/api/media/{media_id}/document/fillers")
+def remove_fillers(media_id: int, body: FillerBody):
+    db, _ = _require_doc(media_id)
+    n = document.apply_fillers(db, media_id, body.words or document.DEFAULT_FILLERS)
+    return {"ignored": n, "edl": document.document_edl(db, media_id)}
+
+
+@app.post("/api/media/{media_id}/document/clamp-gaps")
+def clamp_gaps(media_id: int, body: ClampBody):
+    db, _ = _require_doc(media_id)
+    n = document.apply_clamp_gaps(db, media_id, body.max_gap_s)
+    return {"clamped": n, "edl": document.document_edl(db, media_id)}
+
+
+class ExportBody(BaseModel):
+    out_path: str | None = None
+
+
+@app.post("/api/media/{media_id}/export")
+def export_media(media_id: int, body: ExportBody):
+    db, _ = _require_doc(media_id)
+    job_id = jobs.enqueue(db, "export", media_id=media_id, payload={"out_path": body.out_path})
+    return {"job_id": job_id}
 
 
 # --- jobs ---------------------------------------------------------------------------
