@@ -1,10 +1,12 @@
-"""Level 1 transcription — faster-whisper (CTranslate2), CPU/int8 by default.
+"""Level 1 transcription — faster-whisper driven by the WhisperX pipeline.
 
-Coarse segments only (text/start/end/avg_logprob/language); word timestamps are the
-aligner's job (Level 2). Exposes the SubtitleEdit-style knobs incl. the VAD pre-segment
-silence/gap threshold (`min_silence_ms`) — the "space-between" control the brief places
-upstream of alignment. `device`/`compute_type` fall back to the app defaults (cpu/int8)
-when left blank.
+Consumes the VAD stage's merged ≤30s chunks and transcribes each chunk independently,
+exactly as whisperX does: `condition_on_previous_text=False` (no cross-chunk context, which
+is what stops the repeat/hallucination loops), `without_timestamps=True`, temperature
+fallback, `suppress_tokens=[-1]`, and **each segment's start/end set to the VAD chunk
+boundaries** (not Whisper's internal guesses). Language is detected once and reused.
+
+CPU/int8 by default; `device`/`compute_type` fall back to the app settings when blank.
 """
 from __future__ import annotations
 
@@ -12,14 +14,17 @@ import importlib.util
 
 from .base import Field
 
+SAMPLE_RATE = 16000
+# whisperX default temperature fallback schedule (anti-hallucination)
+_TEMPS = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0]
 _MODELS: dict = {}
 
 
 class FasterWhisperASR:
     id = "faster-whisper"
     stage = "transcribe"
-    label = "faster-whisper (CTranslate2)"
-    inputs: list = []
+    label = "faster-whisper (WhisperX pipeline)"
+    inputs = ["vad"]
 
     def available(self) -> bool:
         return importlib.util.find_spec("faster_whisper") is not None
@@ -34,11 +39,6 @@ class FasterWhisperASR:
             Field("compute_type", "Compute (blank = app default)", "enum", "",
                   options=["", "int8", "int8_float16", "float16", "float32"]),
             Field("beam_size", "Beam size", "int", 5, min=1, max=10),
-            Field("vad_filter", "VAD filter (Silero)", "bool", True),
-            Field("min_silence_ms", "Min silence gap (ms)", "int", 500, min=0, max=5000,
-                  help="VAD space-between threshold — how much silence splits a segment."),
-            Field("condition_on_previous_text", "Condition on previous text", "bool", True),
-            Field("temperature", "Temperature", "float", 0.0, min=0.0, max=1.0),
         ]
 
     def _model(self, name: str, device: str, compute_type: str):
@@ -49,42 +49,68 @@ class FasterWhisperASR:
         return _MODELS[key]
 
     def run(self, ctx, media: dict, config: dict, inputs: dict) -> dict:
+        import numpy as np
+        from faster_whisper.audio import decode_audio
+
         settings = getattr(ctx, "settings", {}) or {}
         device = config.get("device") or settings.get("device", "cpu")
         compute = config.get("compute_type") or settings.get("compute_type", "int8")
-        vad = bool(config.get("vad_filter", True))
 
         ctx.report(f"loading {config.get('model', 'small')} ({device}/{compute})", 0.0)
         model = self._model(config.get("model", "small"), device, compute)
 
-        ctx.report("transcribing", 0.05)
-        segments, info = model.transcribe(
-            media["path"],
-            language=(config.get("language") or None),
-            beam_size=int(config.get("beam_size", 5)),
-            vad_filter=vad,
-            vad_parameters={"min_silence_duration_ms": int(config.get("min_silence_ms", 500))} if vad else None,
-            condition_on_previous_text=bool(config.get("condition_on_previous_text", True)),
-            temperature=float(config.get("temperature", 0.0)),
-            word_timestamps=False,
-        )
+        chunks = inputs["vad"]["items"]
+        if not chunks:
+            return {"kind": "segments", "items": [], "language": config.get("language", "")}
 
-        items = []
-        for i, seg in enumerate(segments):  # generator — iteration drives inference
+        audio = np.asarray(decode_audio(media["path"], sampling_rate=SAMPLE_RATE), dtype=np.float32)
+        lang = config.get("language") or None
+        beam = int(config.get("beam_size", 5))
+
+        items: list = []
+        detected = lang
+        for i, ch in enumerate(chunks):
             ctx.check_cancel()
+            clip = audio[int(ch["start"] * SAMPLE_RATE):int(ch["end"] * SAMPLE_RATE)]
+            if clip.size == 0:
+                continue
+            segs, info = model.transcribe(
+                clip,
+                language=(lang or detected),
+                beam_size=beam,
+                temperature=_TEMPS,
+                condition_on_previous_text=False,
+                without_timestamps=True,
+                vad_filter=False,  # already VAD-segmented upstream
+                no_speech_threshold=0.6,
+                compression_ratio_threshold=2.4,
+                log_prob_threshold=-1.0,
+                suppress_tokens=[-1],
+            )
+            seglist = list(segs)
+            detected = info.language
+            text = " ".join(s.text.strip() for s in seglist).strip()
+            if not text:
+                continue
+            logprobs = [s.avg_logprob for s in seglist if s.avg_logprob is not None]
             items.append({
-                "id": f"seg-{i}",
+                "id": f"seg-{len(items)}",
                 "type": "segment",
-                "idx": i,
-                "start": round(seg.start, 3),
-                "end": round(seg.end, 3),
-                "text": seg.text.strip(),
-                "avg_logprob": seg.avg_logprob,
+                "idx": len(items),
+                "start": round(ch["start"], 3),   # segment bounds = VAD chunk bounds
+                "end": round(ch["end"], 3),
+                "text": text,
+                "avg_logprob": (sum(logprobs) / len(logprobs)) if logprobs else None,
                 "language": info.language,
             })
-            ctx.report(f"segment {i + 1} ({seg.end:.1f}s)", None)
+            ctx.report(f"chunk {i + 1}/{len(chunks)}: {text[:40]}", (i + 1) / len(chunks))
 
-        return {"kind": "segments", "items": items, "language": info.language, "duration": info.duration}
+        return {
+            "kind": "segments",
+            "items": items,
+            "language": detected or config.get("language", ""),
+            "duration": round(len(audio) / SAMPLE_RATE, 3),
+        }
 
 
 def builtin_engines() -> list:

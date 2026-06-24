@@ -6,7 +6,13 @@ dependencies via `engine.inputs`.
 """
 from __future__ import annotations
 
-from .engines import align_whisperx, fakes, transcribe_fasterwhisper
+from .engines import (
+    align_whisperx,
+    fakes,
+    subtitle_import,
+    transcribe_fasterwhisper,
+    vad_silero,
+)
 from .engines.base import Engine
 
 # stage -> { engine_id -> Engine }
@@ -18,7 +24,7 @@ def register(engine: Engine) -> None:
 
 
 def load_builtin() -> None:
-    for module in (fakes, transcribe_fasterwhisper, align_whisperx):
+    for module in (fakes, vad_silero, transcribe_fasterwhisper, subtitle_import, align_whisperx):
         for engine in module.builtin_engines():
             register(engine)
 
@@ -39,16 +45,19 @@ def get_engine(stage: str, engine_id: str) -> Engine:
 
 
 def schema() -> dict:
-    """{stage: {"inputs":[...], "engines": {engine_id: {label, config:[fields]}}}}"""
+    """{stage: {"engines": {engine_id: {label, available, inputs, config:[fields]}}}}
+
+    `inputs` is per-engine because engines under one stage can have different upstream
+    dependencies (e.g. faster-whisper needs 'vad'; subtitle-import needs nothing).
+    """
     out: dict = {}
     for stage, engs in _STAGES.items():
-        any_engine = next(iter(engs.values()))
         out[stage] = {
-            "inputs": list(getattr(any_engine, "inputs", [])),
             "engines": {
                 eid: {
                     "label": e.label,
                     "available": getattr(e, "available", lambda: True)(),
+                    "inputs": list(getattr(e, "inputs", [])),
                     "config": [f.as_dict() for f in e.config_schema()],
                 }
                 for eid, e in engs.items()

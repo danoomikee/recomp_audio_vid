@@ -27,7 +27,7 @@ def test_schema_exposes_stages_engines_and_settings(client):
     stages = body["stages"]
     assert "transcribe" in stages and "align" in stages
     assert {"fake-asr", "fake-asr-2"} <= set(stages["transcribe"]["engines"])
-    assert stages["align"]["inputs"] == ["transcribe"]
+    assert stages["align"]["engines"]["fake-aligner"]["inputs"] == ["transcribe"]
     # config fields are present for the Stage Inspector to render
     keys = {f["key"] for f in stages["transcribe"]["engines"]["fake-asr"]["config"]}
     assert {"max_segment_len", "language"} <= keys
