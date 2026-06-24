@@ -1,0 +1,197 @@
+"""Pure helpers shared by the video pipeline (scene / person / face).
+
+No heavy deps — just math over plain lists — so the algorithmic core of each video stage
+is unit-testable without decoding a frame or loading a model (mirrors `alignment_core.py`
+for the audio side). Boxes are `[x1, y1, x2, y2]` in pixels; embeddings are plain float
+lists; spans are `(start_s, end_s)` tuples.
+
+Holds the bits that are easy to get subtly wrong and that we want pinned by tests:
+  - IoU / containment geometry (track ↔ face association),
+  - cosine similarity + greedy embedding clustering (cast identification),
+  - confidence-weighted voting (per-track gender),
+  - span coalescing + total presence time (character timelines),
+  - splitting tracker output at shot boundaries (identity must not cross a cut).
+"""
+from __future__ import annotations
+
+import math
+
+
+# --- geometry -----------------------------------------------------------------------
+
+def box_area(b) -> float:
+    w = max(0.0, b[2] - b[0])
+    h = max(0.0, b[3] - b[1])
+    return w * h
+
+
+def intersection_area(a, b) -> float:
+    x1, y1 = max(a[0], b[0]), max(a[1], b[1])
+    x2, y2 = min(a[2], b[2]), min(a[3], b[3])
+    return max(0.0, x2 - x1) * max(0.0, y2 - y1)
+
+
+def iou(a, b) -> float:
+    inter = intersection_area(a, b)
+    if inter <= 0.0:
+        return 0.0
+    union = box_area(a) + box_area(b) - inter
+    return inter / union if union > 0 else 0.0
+
+
+def contains_ratio(inner, outer) -> float:
+    """Fraction of `inner`'s area that falls inside `outer` (1.0 = fully contained).
+
+    Used to attach a detected face to the person track whose body box best encloses it.
+    """
+    area = box_area(inner)
+    if area <= 0.0:
+        return 0.0
+    return intersection_area(inner, outer) / area
+
+
+# --- embeddings ---------------------------------------------------------------------
+
+def l2_normalize(v) -> list[float]:
+    norm = math.sqrt(sum(x * x for x in v))
+    if norm == 0.0:
+        return [0.0] * len(v)
+    return [x / norm for x in v]
+
+
+def cosine_similarity(a, b) -> float:
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(x * x for x in b))
+    if na == 0.0 or nb == 0.0:
+        return 0.0
+    return sum(x * y for x, y in zip(a, b)) / (na * nb)
+
+
+def cluster_embeddings(embeddings, threshold: float = 0.5, review_margin: float = 0.05):
+    """Greedy single-pass clustering of embeddings into identities.
+
+    For each embedding (in order) we compare to every existing cluster centroid:
+      - best similarity ≥ threshold              → join that cluster,
+      - threshold > best ≥ threshold-review_margin → join, but flag for human review,
+      - otherwise                                 → start a new cluster.
+    Centroids are running means (re-normalized). Deterministic given input order.
+
+    Returns `(labels, review_flags)`: `labels[i]` is the 0-based cluster id of embedding i
+    (in order of first appearance); `review_flags[i]` is True when the assignment was within
+    `review_margin` of the threshold (a near-miss the owner should eyeball).
+    """
+    centroids: list[list[float]] = []
+    sums: list[list[float]] = []
+    counts: list[int] = []
+    labels: list[int] = []
+    review_flags: list[bool] = []
+
+    for emb in embeddings:
+        best_sim, best = -1.0, -1
+        for ci, c in enumerate(centroids):
+            sim = cosine_similarity(emb, c)
+            if sim > best_sim:
+                best_sim, best = sim, ci
+        if best >= 0 and best_sim >= threshold - review_margin:
+            labels.append(best)
+            review_flags.append(best_sim < threshold)
+            sums[best] = [s + e for s, e in zip(sums[best], emb)]
+            counts[best] += 1
+            centroids[best] = l2_normalize([s / counts[best] for s in sums[best]])
+        else:
+            labels.append(len(centroids))
+            review_flags.append(False)
+            centroids.append(l2_normalize(list(emb)))
+            sums.append(list(emb))
+            counts.append(1)
+    return labels, review_flags
+
+
+# --- voting -------------------------------------------------------------------------
+
+def weighted_vote(items):
+    """`items` = [(label, weight), ...] → (winning_label, confidence in [0,1]).
+
+    Confidence is the winner's share of total weight. Returns (None, 0.0) when empty.
+    Used to settle a track's gender from its per-frame predictions weighted by det score.
+    """
+    totals: dict = {}
+    total = 0.0
+    for label, weight in items:
+        if label is None:
+            continue
+        totals[label] = totals.get(label, 0.0) + weight
+        total += weight
+    if not totals or total <= 0.0:
+        return None, 0.0
+    label = max(totals, key=lambda k: totals[k])
+    return label, totals[label] / total
+
+
+# --- spans --------------------------------------------------------------------------
+
+def coalesce_spans(spans, max_gap: float = 0.0):
+    """Merge overlapping / near-adjacent `(start, end)` spans. Gaps ≤ `max_gap` are bridged.
+
+    Returns a new sorted list of disjoint spans. Inputs need not be sorted.
+    """
+    cleaned = [(float(s), float(e)) for s, e in spans if e > s]
+    if not cleaned:
+        return []
+    cleaned.sort()
+    merged = [list(cleaned[0])]
+    for s, e in cleaned[1:]:
+        if s <= merged[-1][1] + max_gap:
+            merged[-1][1] = max(merged[-1][1], e)
+        else:
+            merged.append([s, e])
+    return [(round(s, 3), round(e, 3)) for s, e in merged]
+
+
+def total_span(spans) -> float:
+    """Total covered duration after coalescing (no double-counting overlaps)."""
+    return round(sum(e - s for s, e in coalesce_spans(spans)), 3)
+
+
+# --- tracker output → shot-bounded tracks -------------------------------------------
+
+def split_tracks_by_shot(detections, shots):
+    """Group per-frame detections into tracks, splitting at shot boundaries.
+
+    `detections`: list of `{"t", "track_id", "box", "conf"}` (one per detected instance
+    per sampled frame). `shots`: list of `{"idx","start","end"}`. A raw tracker id that
+    survives across a cut is split into separate tracks per shot — identity across a cut is
+    the face stage's job, not the tracker's.
+
+    Returns tracks: `[{"track_id", "shot_idx", "start", "end", "n", "box" (mean),
+    "frames":[{"t","box","conf"}...]}]`, ordered by (shot_idx, start).
+    """
+    def shot_of(t):
+        for sh in shots:
+            if sh["start"] <= t < sh["end"]:
+                return sh["idx"]
+        # tail frame exactly at duration → last shot
+        return shots[-1]["idx"] if shots else 0
+
+    groups: dict = {}
+    for d in detections:
+        key = (shot_of(d["t"]), d["track_id"])
+        groups.setdefault(key, []).append(d)
+
+    tracks = []
+    for (shot_idx, track_id), dets in groups.items():
+        dets.sort(key=lambda d: d["t"])
+        n = len(dets)
+        mean_box = [round(sum(d["box"][i] for d in dets) / n, 2) for i in range(4)]
+        tracks.append({
+            "track_id": track_id,
+            "shot_idx": shot_idx,
+            "start": round(dets[0]["t"], 3),
+            "end": round(dets[-1]["t"], 3),
+            "n": n,
+            "box": mean_box,
+            "frames": [{"t": round(d["t"], 3), "box": d["box"], "conf": round(d.get("conf", 1.0), 4)}
+                       for d in dets],
+        })
+    tracks.sort(key=lambda tr: (tr["shot_idx"], tr["start"]))
+    return tracks

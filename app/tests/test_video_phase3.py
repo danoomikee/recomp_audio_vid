@@ -88,3 +88,38 @@ def test_pyscenedetect_finds_hard_cut(client, tmp_path):
     assert abs(items[0]["end"] - 1.0) < 0.3         # boundary near the black->white switch
     assert items[0]["start"] == 0.0                 # first shot starts at 0
     assert abs(items[-1]["end"] - 2.0) < 0.3        # last shot ends at clip duration
+
+
+@pytest.mark.skipif(not (_HAS_FFMPEG and _HAS_SCENEDETECT),
+                    reason="needs ffmpeg + scenedetect")
+def test_scene_histogram_merges_recurring_setting(client, tmp_path):
+    # black -> white -> black: 3 shots, but the two black shots are the same "setting",
+    # so the real histogram grouper should fold all three into ONE scene (the podcast case).
+    src = tmp_path / "bwb.mp4"
+    subprocess.run(
+        ["ffmpeg", "-y",
+         "-f", "lavfi", "-i", "color=c=black:s=320x240:d=1:r=10",
+         "-f", "lavfi", "-i", "color=c=white:s=320x240:d=1:r=10",
+         "-f", "lavfi", "-i", "color=c=black:s=320x240:d=1:r=10",
+         "-filter_complex", "[0:v][1:v][2:v]concat=n=3:v=1:a=0[v]",
+         "-map", "[v]", "-pix_fmt", "yuv420p", str(src)],
+        capture_output=True, check=True)
+
+    mid = client.post("/api/media", json={"path": str(src)}).json()["id"]
+    client.post(f"/api/media/{mid}/stages/shot/run",
+                json={"engine": "pyscenedetect",
+                      "config": {"detector": "content", "threshold": 27.0, "min_scene_len_s": 0.3}})
+    client.post("/api/jobs/run")
+    shots = client.get(f"/api/media/{mid}/stages/shot").json()["output"]["items"]
+    assert len(shots) == 3, [(s["start"], s["end"]) for s in shots]
+
+    r = client.post(f"/api/media/{mid}/stages/scene/run",
+                    json={"engine": "scene-histogram",
+                          "config": {"threshold": 0.6, "lookback": 2, "samples_per_shot": 2}})
+    assert r.status_code == 200, r.text
+    client.post("/api/jobs/run")
+    res = client.get(f"/api/media/{mid}/stages/scene").json()
+    assert res["active_run"]["status"] == "done", res["active_run"]
+    scenes = res["output"]["items"]
+    assert len(scenes) == 1                          # the two black shots recur -> one scene
+    assert scenes[0]["shots"] == [0, 1, 2]

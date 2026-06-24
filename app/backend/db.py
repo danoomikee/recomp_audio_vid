@@ -148,10 +148,52 @@ def _m2_documents(db) -> None:
     )
 
 
+def _m3_characters(db) -> None:
+    """Phase 3: the character profiler — the editable, queryable cast list.
+
+    Built from the active `face` run (like `documents` is built from `align`): one row per
+    cast identity, with a per-track presence span table. Editing label/gender/assignment is
+    non-destructive at the media level but, like the document, a rebuild (regenerate) starts
+    fresh (regenerate-forgets-edits). `scene_id` on a span is reserved for Phase 4 fusion.
+    """
+    db.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS characters (
+            id            INTEGER PRIMARY KEY,
+            media_id      INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
+            source_run_id INTEGER,
+            identity_key  TEXT    NOT NULL,        -- cluster id from the face stage
+            label         TEXT,                    -- editable display name
+            gender        TEXT,                    -- 'male' | 'female' | 'unknown'
+            gender_source TEXT    NOT NULL DEFAULT 'auto',   -- 'auto' | 'manual'
+            n_tracks      INTEGER NOT NULL DEFAULT 0,
+            screen_time_s REAL    NOT NULL DEFAULT 0,
+            thumb_track_id TEXT,
+            review        INTEGER NOT NULL DEFAULT 0,
+            edited        INTEGER NOT NULL DEFAULT 0,
+            created_at    TEXT    NOT NULL,
+            UNIQUE(media_id, identity_key)
+        );
+        CREATE TABLE IF NOT EXISTS character_spans (
+            id             INTEGER PRIMARY KEY,
+            character_id   INTEGER NOT NULL REFERENCES characters(id) ON DELETE CASCADE,
+            start_s        REAL    NOT NULL,
+            end_s          REAL    NOT NULL,
+            shot_idx       INTEGER,
+            scene_id       INTEGER,
+            source_track_id TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_char_media ON characters(media_id);
+        CREATE INDEX IF NOT EXISTS idx_span_char ON character_spans(character_id);
+        """
+    )
+
+
 # Append-only. Each entry is (version, sql_or_callable).
 MIGRATIONS: list = [
     (1, _m1_align_models),
     (2, _m2_documents),
+    (3, _m3_characters),
 ]
 
 

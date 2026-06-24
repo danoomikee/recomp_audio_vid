@@ -13,11 +13,12 @@ conventions, the exact stage contracts, and what Phase 3+ needs. Plan of record 
 | 0 | Backend spine: registry, jobs, cache/provenance, settings | done |
 | 1 | Audio MVP: `vad → transcribe → align`, editable HF language registry, subtitle-import | done, validated on real media |
 | 2 | Descript editor core: editable word document, EDL walk, ffmpeg export | done, real export round-trip green |
-| 3 | Video pipeline: **`shot` stage (PySceneDetect) — done**; `scene`/`person`/`face`/`character` next | in progress |
+| 3 | Video pipeline: `shot`→`scene`→`person`→`face`→`character` profiler — **all built, fakes-tested** | done (live model runs pending owner) |
 
-- **Tests:** `33 passing` (run `python -m pytest app/tests -q`). No model downloads (fakes);
-  the one real-video test is gated on ffmpeg+scenedetect and runs PySceneDetect on a generated
-  hard-cut clip.
+- **Tests:** `63 passing` (run `python -m pytest app/tests -q`). No model downloads (fakes);
+  real-video tests are gated on ffmpeg+scenedetect (PySceneDetect on a generated hard-cut clip,
+  and scene grouping on a b/w/b clip). YOLO/InsightFace paths are fakes-tested only — the owner
+  runs those live.
 - **Git:** clean history, ~8 commits, branch `main`. ffmpeg + ffprobe present at `C:\ffmpeg\bin`.
 - **Validated live** (see [TerminalOutput.md](TerminalOutput.md)): WhisperX pipeline fixed
   hallucination/mega-segments; **~5× real-time on CPU** (base model, 3:45 clip = 45s);
@@ -37,22 +38,28 @@ backend/
   langreg.py     editable language->HF wav2vec2 registry (seeds incl. Amharic)
   document.py    editable word+gap document; ignore/edit/filler/clamp; compute_edl  (Phase 2)
   export.py      ffmpeg trim+concat over the EDL; 'export' job handler              (Phase 2)
+  profile.py     character profiler: aggregate face run -> characters/spans; edit/merge/reassign (Phase 3)
   subtitles.py   .srt/.vtt parser
   main.py        FastAPI: all routes
   engines/
     base.py                  Engine Protocol + Field config-schema primitives
-    fakes.py                 stub transcribe/align engines (tests, UI dev)
+    fakes.py                 stub engines incl. fake-shots/scenes/person/face (tests, UI dev)
     vad_silero.py            VAD stage: Silero (faster-whisper bundled) + merge_chunks
     transcribe_fasterwhisper.py   faster-whisper, per-chunk (WhisperX pipeline)
     subtitle_import.py       transcribe engine: manual .srt/.vtt -> segments
     alignment_core.py        vendored whisperX CTC DP (get_trellis/backtrack/merge/interp)
     align_whisperx.py        align engine: faithful port of whisperX align()
-    shot_pyscenedetect.py    shot stage: PySceneDetect content/adaptive (Phase 3)
+    video_core.py            pure video helpers: IoU, cosine, clustering, spans, track-split (Phase 3)
+    shot_pyscenedetect.py    shot stage: PySceneDetect content/adaptive            (Phase 3 C1)
+    scene_histogram.py       scene stage: HSV-hist embedding + shot->scene grouping (Phase 3 C2)
+    person_yolo.py           person stage: YOLO11n + ByteTrack (lazy)              (Phase 3 C3)
+    face_insightface.py      face stage: InsightFace buffalo_l + cast cluster (lazy)(Phase 3 C4)
 scripts/
   smoke_audio.py   live: vad->transcribe->align (or --subtitle) on real media
   smoke_edit.py    live: edit transcript (fillers/gaps/drop) -> ffmpeg export
-  smoke_video.py   live: shot detection on real video                          (Phase 3)
-tests/             33 tests; conftest.py uses temp DB + AVA_NO_WORKER, drains via /api/jobs/run
+  smoke_video.py   live: shot->scene->person->face->profile on real video         (Phase 3)
+tests/             63 tests; conftest.py uses temp DB + AVA_NO_WORKER, drains via /api/jobs/run
+                   test_video_core.py (pure), test_video_pipeline.py (scene/face/profiler+spine)
 ```
 
 WhisperX is cloned for reference in the session scratchpad (not in repo); re-clone if needed:
@@ -78,11 +85,32 @@ align (whisperx-ctc, inputs=["transcribe"])
 
 document.build_document(media)  # materializes the editable model from the active align run
   -> tokens table rows (word + synthetic gap), then export walks compute_edl()
+
+# --- video pipeline (Phase 3), independent of audio ---
+shot (pyscenedetect | fake-shots, inputs=[])
+  -> {kind:"shots", items:[{id,idx,start,end,start_frame,end_frame}], duration, fps}
+
+scene (scene-histogram | fake-scenes, inputs=["shot"])
+  -> {kind:"scenes", items:[{id,idx,start,end,shots:[shot_idx],n_shots}], duration}
+
+person (yolo-bytetrack | fake-person, inputs=["shot"])
+  -> {kind:"person_tracks", items:[{id,track_id,shot_idx,start,end,n,box,frames:[{t,box,conf}]}], duration, fps}
+
+face (insightface-buffalo | fake-face, inputs=["person","shot"])
+  -> {kind:"face_tracks", items:[{id,person_track_id,shot_idx,identity_id,gender,gender_conf,age,review,embedding}], identities:[{identity_id,n_tracks,gender,review}], duration}
+
+profile.build_profile(media)  # materializes the cast list from the active face run (like document)
+  -> characters + character_spans tables (_m3); GET/PATCH/merge/reassign via /api/.../profile/*
 ```
 
 **`tokens` table (the editable unified model, `_m2`):**
 `id, document_id, idx, kind('word'|'gap'), word, start_s, end_s, score, segment_id, speaker_id, scene_id, ignored, edited`.
-**`speaker_id` and `scene_id` are already present and NULL — Phase 3/4 fills them.**
+**`speaker_id` and `scene_id` are already present and NULL — Phase 4 fusion fills them.**
+
+**`characters` / `character_spans` tables (the cast list, `_m3`):** `characters(id, media_id,
+source_run_id, identity_key, label, gender, gender_source, n_tracks, screen_time_s,
+thumb_track_id, review, edited, created_at)`; `character_spans(id, character_id, start_s, end_s,
+shot_idx, scene_id, source_track_id)`. Built from the active `face` run; `scene_id` reserved for fusion.
 
 Editing is non-destructive (`ignored` toggle / clamp / edit); `compute_edl` coalesces
 contiguous non-ignored token ranges → the source ranges export concatenates.
@@ -113,41 +141,49 @@ Gate real-binary tests on availability (e.g. `shutil.which("ffmpeg")`).
 
 ---
 
-## 5. Next: Phase 3 — Video pipeline (the immediate task)
+## 5. Phase 3 — Video pipeline (BUILT, fakes-tested; live model runs pending)
 
-Independent of audio. Build as new stages emitting cached, inspectable, **correctable**
-artifacts. Design decisions already locked from research (roadmap §5, §8):
+Independent of audio. New stages emit cached, inspectable, **correctable** artifacts. All
+five sub-stages are built with real engines (heavy models lazy-imported + `available()`-gated)
+plus `fake-*` stubs, and the algorithmic cores are unit-tested. **Owner will do the live
+model-download runs** (YOLO/InsightFace) once the editor UI exists to view results.
 
-| Stage (new) | Engine / tools | inputs | Emits |
-|---|---|---|---|
-| `shot` (C1) ✅ | PySceneDetect (content/adaptive) `pyscenedetect`; auto-downscale + min-shot + frame-skip levers; `fake-shots` stub for tests | [] | `{kind:"shots", items:[{id,idx,start,end,start_frame,end_frame}], duration, fps}` |
-| `scene` (C2) | cluster shots → scenes via CLIP/background embedding + recurring face; Places365 per-shot tag | ["shot"] | scenes grouping shots (podcast back-and-forth = one scene) |
-| `person` (C3) | YOLO11n + ByteTrack | ["shot"] | per-shot person tracks + body boxes |
-| `face` (C4) | InsightFace `buffalo_l` (ONNX/int8, has gender-age head); cosine cast-clustering, near-threshold → review flag | ["person","shot"] | face tracks + embeddings + gender |
-| `character` (C5) | profiler: cast list = identity × gender × presence-spans × speaking-spans | ["face"] | **typed tables + CVAT-style review UI (big — owner priority)** |
+| Stage | Engine(s) | inputs | Emits | Status |
+|---|---|---|---|---|
+| `shot` (C1) | `pyscenedetect` (content/adaptive; auto-downscale/min-shot/frame-skip) · `fake-shots` | [] | `{kind:"shots", items:[{id,idx,start,end,start_frame,end_frame}], duration, fps}` | ✅ real roundtrip tested |
+| `scene` (C2) | `scene-histogram` (HSV-hist embedding + `group_shots_into_scenes`) · `fake-scenes` | ["shot"] | `{kind:"scenes", items:[{id,idx,start,end,shots:[],n_shots}], duration}` | ✅ real merge tested (b/w/b→1 scene) |
+| `person` (C3) | `yolo-bytetrack` (YOLO11n+ByteTrack, self-decoded frames @ sample_fps) · `fake-person` | ["shot"] | `{kind:"person_tracks", items:[{id,track_id,shot_idx,start,end,n,box,frames:[{t,box,conf}]}], duration, fps}` | ✅ fakes; model run pending |
+| `face` (C4) | `insightface-buffalo` (buffalo_l ONNX; embedding+gender+age; cosine cast-cluster, review flag) · `fake-face` | ["person","shot"] | `{kind:"face_tracks", items:[{id,person_track_id,identity_id,gender,gender_conf,age,review,embedding,...}], identities:[...], duration}` | ✅ fakes; model run pending |
+| `character` (C5) | **profiler module** `profile.py` (not a swappable engine — mirrors `document.py`) | active `face` run | typed tables `characters` + `character_spans` (`_m3`); presence timeline, gender vote, screen time | ✅ build/edit/merge/reassign tested |
 
-**Critical owner requirements (from comments.md/discussions.md):**
-- **Two-level structure:** PySceneDetect gives *shots*; cluster them into *scenes* (a scene
-  has many shots — camera cutting between Mr X / Mrs Y in a podcast is ONE scene).
-- **Character profiler must have a first-class inspect/correct UI** (boxes on the player,
-  click a face thumbnail to reassign identity, per-character presence/speaking timelines,
-  gender override). Manual correction matters a lot to the owner. CVAT is the UX reference.
-- Inspect/correct/regenerate is a cross-cutting principle for **every** stage, audio + video.
+**Key as-built design choices:**
+- **C5 is a profiler module, not a stage engine** (there's one cast list; the point is query +
+  manual correction). Built from the active `face` run like `document` is from `align`.
+  API: `POST /profile/build`, `GET /profile`, `PATCH .../characters/{id}/label|gender`,
+  `POST .../characters/{id}/merge`, `POST /profile/reassign`. Rebuild = regenerate-forgets-edits.
+- **Shared pure core `engines/video_core.py`** (mirrors `alignment_core.py`): IoU/containment,
+  cosine, `cluster_embeddings` (greedy, review-margin flag), `weighted_vote`, `coalesce_spans`/
+  `total_span`, `split_tracks_by_shot` (identity must not cross a cut). All unit-tested.
+- **Two-level structure satisfied:** `shot` = cuts (PySceneDetect); `scene` = recurring-setting
+  groups (`group_shots_into_scenes`: interval-extension over a similarity window → podcast
+  A/B/A/B back-and-forth collapses to one scene; verified on real b/w/b frames).
+- **C3 self-decodes frames** with OpenCV at `sample_fps` (exact timestamps) and calls
+  `model.track(frame, persist=True)`; tracks then split at shot boundaries.
+- **C4 attaches one face per person box** (`pick_face_for_person` by containment), summarizes a
+  track (mean embedding, weighted gender vote), then clusters track means into cast identities.
 
-**CPU efficiency levers:** sample 3–5 fps for detect/track; compute face embeddings once per
-track; downscale to ~640px; ONNX + INT8; run scene detect first and let shot boundaries drive
-sampling windows. Plan: ~1h footage ≈ 1–few h wall-clock — validate on real video early.
+**Still TODO for the CVAT-style review UI** (owner priority, deferred with the rest of the UI):
+boxes-on-player, click-face-to-reassign, per-character presence/speaking timelines, gender
+override. The *data layer* for all of it now exists (profiler typed tables + reassign/merge/
+gender endpoints); only the React surface is missing.
 
-**Licenses (personal use OK):** YOLO11n AGPL-3.0 (swap to YOLOX/YOLO-NAS only if distributing);
-InsightFace buffalo packs = non-commercial research; both fine for personal/non-distributed.
+**CPU levers wired:** `sample_fps` (person/face), `imgsz`/`det_size` downscale, per-track face
+embedding computed once, histogram downscale for scene. ~1h footage ≈ 1–few h wall-clock —
+validate on real video when running models.
 
-**Storage:** store raw shot/person/face outputs as JSON artifacts (like other stages); give
-the **character profiler typed tables** (it's the queryable, correctable cast list), mirroring
-how `document`/`tokens` is typed. Add via migration `_m3+`.
-
-**Progress:** `shot` stage shipped (`pyscenedetect` engine + `fake-shots` stub + `smoke_video.py`
-+ gated real roundtrip test). **Next slice:** `person`+`face` tracks, then `scene` grouping
-(cluster shots), then the `character` profiler + review UI.
+**Licenses (personal use OK):** PySceneDetect BSD-3; YOLO11n AGPL-3.0 (swap to YOLOX/YOLO-NAS
+only if distributing); InsightFace buffalo packs = non-commercial research. All fine for
+personal/non-distributed use. Install for live runs: `pip install ultralytics insightface onnxruntime`.
 
 ---
 

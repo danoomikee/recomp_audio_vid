@@ -1,16 +1,19 @@
 """Live smoke test for the Phase 3 video pipeline on a REAL video file.
 
-Currently covers the first stage — shot detection (the cuts between continuous takes):
+Runs the whole video chain on the actual stage/job machinery, skipping any stage whose
+model isn't installed (YOLO / InsightFace download on first use):
 
-    shot (PySceneDetect content/adaptive, downscaled for CPU)
+    shot (PySceneDetect) -> scene (HSV histogram grouping)
+                         -> person (YOLO11n+ByteTrack) -> face (InsightFace buffalo_l)
+                         -> character profile (the cast list)
 
 Usage (from the repo root):
 
     python app/scripts/smoke_video.py "D:/clip.mp4"
     python app/scripts/smoke_video.py "D:/clip.mp4" --detector adaptive --threshold 3
-    python app/scripts/smoke_video.py "D:/clip.mp4" --min-shot 1.0 --downscale 2
+    python app/scripts/smoke_video.py "D:/clip.mp4" --sample-fps 3 --shot-only
 
-Prints total shot count + the first/last shots with timing so coverage is unambiguous.
+Prints per-stage counts + first/last items so coverage is unambiguous, then the cast list.
 """
 from __future__ import annotations
 
@@ -23,7 +26,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # make `backend` importable
 os.environ["AVA_NO_WORKER"] = "1"  # we drain the queue synchronously here
 
-from backend import cache, db as dbmod, jobs  # noqa: E402
+from backend import cache, db as dbmod, jobs, profile, registry  # noqa: E402
 
 
 def _run_stage(db, media_id, stage, engine, config):
@@ -55,6 +58,8 @@ def main() -> None:
     ap.add_argument("--min-shot", type=float, default=0.6, help="min shot length (s)")
     ap.add_argument("--downscale", type=int, default=0, help="0 = auto")
     ap.add_argument("--frame-skip", type=int, default=0)
+    ap.add_argument("--sample-fps", type=float, default=4.0, help="person/face sample rate")
+    ap.add_argument("--shot-only", action="store_true", help="stop after shot detection")
     args = ap.parse_args()
 
     if not Path(args.media).exists():
@@ -79,8 +84,41 @@ def main() -> None:
     _show("shots", shots["items"],
           lambda s: f"shot {s['idx']:>3}: [{s['start']:.2f}-{s['end']:.2f}]  ({s['end'] - s['start']:.2f}s)")
     print(f"     duration = {shots.get('duration')}s, fps = {shots.get('fps')}")
+    if args.shot_only:
+        print("\nOK — shot detection ran on real video.")
+        return
 
-    print("\nOK — shot detection ran on real video.")
+    print("Grouping shots into scenes (HSV histogram)...")
+    scenes = _run_stage(db, media_id, "scene", "scene-histogram", {})
+    _show("scenes", scenes["items"],
+          lambda s: f"scene {s['idx']}: [{s['start']:.2f}-{s['end']:.2f}]  shots {s['shots']}")
+
+    if registry.get_engine("person", "yolo-bytetrack").available():
+        print("Detecting + tracking people (YOLO11n + ByteTrack)...")
+        persons = _run_stage(db, media_id, "person", "yolo-bytetrack", {"sample_fps": args.sample_fps})
+        _show("person tracks", persons["items"],
+              lambda p: f"{p['id']}: shot {p['shot_idx']} [{p['start']:.2f}-{p['end']:.2f}] ({p['n']} frames)")
+    else:
+        print("  (skip person: `pip install ultralytics` to enable)")
+        return
+
+    if registry.get_engine("face", "insightface-buffalo").available():
+        print("Recognizing faces + clustering cast (InsightFace buffalo_l)...")
+        faces = _run_stage(db, media_id, "face", "insightface-buffalo", {})
+        _show("face tracks", faces["items"],
+              lambda f: f"{f['id']}: {f['identity_id']} {f['gender']} (conf {f['gender_conf']}){' [REVIEW]' if f['review'] else ''}")
+        print(f"     identities = {[i['identity_id'] for i in faces['identities']]}")
+
+        profile.build_profile(db, media_id)
+        prof = profile.get_profile(db, media_id)
+        print(f"\nCast list ({len(prof['characters'])}):")
+        for c in prof["characters"]:
+            print(f"  {c['label']}: {c['gender']} | {c['screen_time_s']}s on screen | "
+                  f"{c['n_tracks']} tracks{' | REVIEW' if c['review'] else ''}")
+    else:
+        print("  (skip face: `pip install insightface onnxruntime` to enable)")
+
+    print("\nOK — video pipeline ran on real video.")
 
 
 if __name__ == "__main__":

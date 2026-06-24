@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
-from . import cache, db as dbmod, document, export, jobs, langreg, registry, settings
+from . import cache, db as dbmod, document, export, jobs, langreg, profile, registry, settings
 
 
 def _now() -> str:
@@ -297,6 +297,77 @@ def clamp_gaps(media_id: int, body: ClampBody):
     db, _ = _require_doc(media_id)
     n = document.apply_clamp_gaps(db, media_id, body.max_gap_s)
     return {"clamped": n, "edl": document.document_edl(db, media_id)}
+
+
+# --- character profiler (the cast list) ---------------------------------------------
+
+def _require_profile(media_id: int):
+    db = dbmod.get_db()
+    prof = profile.get_profile(db, media_id)
+    if prof is None:
+        raise HTTPException(404, "no profile — build it first")
+    return db, prof
+
+
+class LabelBody(BaseModel):
+    label: str
+
+
+class GenderBody(BaseModel):
+    gender: str
+
+
+class MergeBody(BaseModel):
+    drop_id: int
+
+
+class ReassignBody(BaseModel):
+    source_track_id: str
+    target_character_id: int
+
+
+@app.post("/api/media/{media_id}/profile/build")
+def build_profile(media_id: int):
+    db = dbmod.get_db()
+    try:
+        profile.build_profile(db, media_id)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return profile.get_profile(db, media_id)
+
+
+@app.get("/api/media/{media_id}/profile")
+def get_profile(media_id: int):
+    _, prof = _require_profile(media_id)
+    return prof
+
+
+@app.patch("/api/media/{media_id}/profile/characters/{character_id}/label")
+def set_character_label(media_id: int, character_id: int, body: LabelBody):
+    db, _ = _require_profile(media_id)
+    profile.set_label(db, character_id, body.label)
+    return profile.get_profile(db, media_id)
+
+
+@app.patch("/api/media/{media_id}/profile/characters/{character_id}/gender")
+def set_character_gender(media_id: int, character_id: int, body: GenderBody):
+    db, _ = _require_profile(media_id)
+    profile.set_gender(db, character_id, body.gender)
+    return profile.get_profile(db, media_id)
+
+
+@app.post("/api/media/{media_id}/profile/characters/{character_id}/merge")
+def merge_character(media_id: int, character_id: int, body: MergeBody):
+    db, _ = _require_profile(media_id)
+    profile.merge_characters(db, character_id, body.drop_id)
+    return profile.get_profile(db, media_id)
+
+
+@app.post("/api/media/{media_id}/profile/reassign")
+def reassign_character_track(media_id: int, body: ReassignBody):
+    db, _ = _require_profile(media_id)
+    profile.reassign_track(db, body.source_track_id, body.target_character_id)
+    return profile.get_profile(db, media_id)
 
 
 class ExportBody(BaseModel):

@@ -87,6 +87,103 @@ class _FakeShots:
         return {"kind": "shots", "items": items, "duration": round(duration, 3)}
 
 
+class _FakeScenes:
+    """Groups shots into scenes by a fixed run length (no frame decode).
+
+    Stand-in for the histogram/CLIP scene grouper so downstream + the spine are testable.
+    """
+
+    id = "fake-scenes"
+    stage = "scene"
+    label = "Fake scenes (fixed grouping)"
+    inputs = ["shot"]
+
+    def config_schema(self) -> list[Field]:
+        return [Field("shots_per_scene", "Shots per scene", "int", 2, min=1, max=20)]
+
+    def run(self, ctx, media: dict, config: dict, inputs: dict) -> dict:
+        shots = inputs["shot"]["items"]
+        per = max(1, int(config.get("shots_per_scene", 2)))
+        items = []
+        for new_idx, base in enumerate(range(0, len(shots), per)):
+            group = shots[base:base + per]
+            items.append({"id": f"scene-{new_idx}", "type": "scene", "idx": new_idx,
+                          "start": group[0]["start"], "end": group[-1]["end"],
+                          "shots": [s["idx"] for s in group], "n_shots": len(group)})
+        ctx.report(f"{len(items)} scenes", 1.0)
+        return {"kind": "scenes", "items": items, "duration": inputs["shot"].get("duration")}
+
+
+class _FakePerson:
+    """One person track per shot; the speaker alternates left/right by shot parity.
+
+    Simulates a two-person podcast cutting between two cameras — exactly the case the
+    scene/character logic must handle. Left box -> person A, right box -> person B.
+    """
+
+    id = "fake-person"
+    stage = "person"
+    label = "Fake person tracks (alternating speaker)"
+    inputs = ["shot"]
+
+    def config_schema(self) -> list[Field]:
+        return []
+
+    def run(self, ctx, media: dict, config: dict, inputs: dict) -> dict:
+        shots = inputs["shot"]["items"]
+        items = []
+        for sh in shots:
+            left = sh["idx"] % 2 == 0
+            box = [0.0, 0.0, 50.0, 100.0] if left else [50.0, 0.0, 100.0, 100.0]
+            frames = [{"t": sh["start"], "box": box, "conf": 0.9},
+                      {"t": sh["end"], "box": box, "conf": 0.9}]
+            items.append({"id": f"person-{sh['idx']}-0", "type": "person_track", "track_id": 0,
+                          "shot_idx": sh["idx"], "start": sh["start"], "end": sh["end"],
+                          "n": 2, "box": box, "frames": frames})
+        ctx.report(f"{len(items)} person tracks", 1.0)
+        return {"kind": "person_tracks", "items": items,
+                "duration": inputs["shot"].get("duration"), "fps": 25.0}
+
+
+class _FakeFace:
+    """A face track per person track; identity + gender keyed off the body-box side.
+
+    Left box -> identity 'id-0' (female), right box -> 'id-1' (male). Gives the character
+    profiler a deterministic two-person cast with known presence spans.
+    """
+
+    id = "fake-face"
+    stage = "face"
+    label = "Fake face tracks (deterministic cast)"
+    inputs = ["person", "shot"]
+
+    def config_schema(self) -> list[Field]:
+        return []
+
+    def run(self, ctx, media: dict, config: dict, inputs: dict) -> dict:
+        persons = inputs["person"]["items"]
+        items, identities = [], {}
+        for p in persons:
+            cx = (p["box"][0] + p["box"][2]) / 2.0
+            if cx < 50.0:
+                identity, gender, emb = "id-0", "female", [1.0, 0.0]
+            else:
+                identity, gender, emb = "id-1", "male", [0.0, 1.0]
+            items.append({"id": f"face-{p['id']}", "type": "face_track",
+                          "person_track_id": p["id"], "shot_idx": p["shot_idx"],
+                          "start": p["start"], "end": p["end"], "box": p["box"],
+                          "identity_id": identity, "gender": gender, "gender_conf": 1.0,
+                          "age": 30, "n_faces": 2, "review": False, "embedding": emb})
+            idn = identities.setdefault(identity, {"identity_id": identity, "n_tracks": 0,
+                                                   "gender": gender, "gender_conf": 1.0,
+                                                   "review": False})
+            idn["n_tracks"] += 1
+        ctx.report(f"{len(items)} face tracks, {len(identities)} identities", 1.0)
+        return {"kind": "face_tracks", "items": items,
+                "identities": list(identities.values()),
+                "duration": inputs["person"].get("duration")}
+
+
 class _FakeAligner:
     """Expands each transcribe segment into evenly spaced word tokens."""
 
@@ -133,4 +230,7 @@ def builtin_engines() -> list:
         _FakeASR("fake-asr-2", "Fake ASR alt (5 words/seg)", words_per_segment=5),
         _FakeAligner(),
         _FakeShots(),
+        _FakeScenes(),
+        _FakePerson(),
+        _FakeFace(),
     ]
