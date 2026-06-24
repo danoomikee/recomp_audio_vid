@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+.venv/
+venv/
+env/
+
+# SQLite
+*.db
+*.db-wal
+*.db-shm
+
+# Frontend (added later)
+node_modules/
+dist/
+.vite/
+
+# Media / model artifacts
+media_store/
+*.onnx
+*.wav
+*.mp4
+*.mkv
+
+# OS
+.DS_Store
+Thumbs.db
