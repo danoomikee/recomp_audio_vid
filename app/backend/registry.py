@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from .engines import (
     align_whisperx,
+    diarize_pyannote,
     face_insightface,
     fakes,
     person_yolo,
@@ -32,7 +33,7 @@ def register(engine: Engine) -> None:
 def load_builtin() -> None:
     for module in (fakes, vad_silero, transcribe_fasterwhisper, subtitle_import,
                    align_whisperx, shot_pyscenedetect, scene_histogram, scene_clip,
-                   scene_places365, person_yolo, face_insightface):
+                   scene_places365, person_yolo, face_insightface, diarize_pyannote):
         for engine in module.builtin_engines():
             register(engine)
 

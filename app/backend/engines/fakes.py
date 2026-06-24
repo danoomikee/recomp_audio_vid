@@ -184,6 +184,40 @@ class _FakeFace:
                 "duration": inputs["person"].get("duration")}
 
 
+class _FakeDiarize:
+    """Alternating two-speaker turns of fixed length (no audio analysis).
+
+    Stand-in for pyannote so fusion (token stamping + speaker↔cast linking) is testable. With
+    turn_len matching the fake shot length, SPEAKER_00 lines up with the even-shot speaker and
+    SPEAKER_01 with the odd-shot speaker — exactly the two-person podcast the cast fakes model.
+    """
+
+    id = "fake-diarize"
+    stage = "diarize"
+    label = "Fake diarization (alternating turns)"
+    inputs: list = []
+
+    def config_schema(self) -> list[Field]:
+        return [
+            Field("turn_len", "Turn length (s)", "float", 3.0, min=0.5, max=60.0),
+            Field("n_speakers", "Speakers", "int", 2, min=1, max=8),
+        ]
+
+    def run(self, ctx, media: dict, config: dict, inputs: dict) -> dict:
+        duration = float(media.get("duration") or 30.0)
+        turn_len = max(0.5, float(config.get("turn_len", 3.0)))
+        n_spk = max(1, int(config.get("n_speakers", 2)))
+        items, t, i = [], 0.0, 0
+        while t < duration - 1e-6:
+            end = min(t + turn_len, duration)
+            items.append({"id": f"turn-{i}", "type": "turn", "speaker": f"SPEAKER_{i % n_spk:02d}",
+                          "start": round(t, 3), "end": round(end, 3)})
+            t, i = end, i + 1
+        labels = sorted({it["speaker"] for it in items})
+        ctx.report(f"{len(items)} turns, {len(labels)} speakers", 1.0)
+        return {"kind": "diarization", "items": items, "speakers": labels, "duration": round(duration, 3)}
+
+
 class _FakeAligner:
     """Expands each transcribe segment into evenly spaced word tokens."""
 
@@ -233,4 +267,5 @@ def builtin_engines() -> list:
         _FakeScenes(),
         _FakePerson(),
         _FakeFace(),
+        _FakeDiarize(),
     ]

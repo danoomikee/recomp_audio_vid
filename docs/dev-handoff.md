@@ -15,11 +15,12 @@ conventions, the exact stage contracts, and what Phase 3+ needs. Plan of record 
 | 2 | Descript editor core: editable word document, EDL walk, ffmpeg export | done, real export round-trip green |
 | 3 | Video pipeline: `shot`→`scene`→`person`→`face`→`character` profiler — **all built, fakes-tested** | done; live model runs validated by owner |
 | D | **Web UI** (`app/frontend/`): Stage Inspector (run any engine+config) · video player · Descript transcript editor · cast review · scene/shot timeline | v1 built; owner browser-testing |
+| 4 | **Fusion**: `diarize` stage + `fusion.py` — stamps `tokens.speaker_id`/`scene_id`, links speakers↔cast (on-screen correlation) | done (ASD lip-sync refinement still future) |
 
-- **Tests:** `63 passing` (run `python -m pytest app/tests -q`). No model downloads (fakes);
+- **Tests:** `81 passing` (run `python -m pytest app/tests -q`). No model downloads (fakes);
   real-video tests are gated on ffmpeg+scenedetect (PySceneDetect on a generated hard-cut clip,
-  and scene grouping on a b/w/b clip). YOLO/InsightFace paths are fakes-tested only — the owner
-  runs those live.
+  and scene grouping on a b/w/b clip). YOLO/InsightFace/pyannote paths are fakes-tested only —
+  the owner runs those live.
 - **Git:** clean history, ~8 commits, branch `main`. ffmpeg + ffprobe present at `C:\ffmpeg\bin`.
 - **Validated live** (see [TerminalOutput.md](TerminalOutput.md)): WhisperX pipeline fixed
   hallucination/mega-segments; **~5× real-time on CPU** (base model, 3:45 clip = 45s);
@@ -40,6 +41,7 @@ backend/
   document.py    editable word+gap document; ignore/edit/filler/clamp; compute_edl  (Phase 2)
   export.py      ffmpeg trim+concat over the EDL; 'export' job handler              (Phase 2)
   profile.py     character profiler: aggregate face run -> characters/spans; edit/merge/reassign (Phase 3)
+  fusion.py      stamps tokens.speaker_id/scene_id; links speakers<->cast; speakers table (Phase 4)
   subtitles.py   .srt/.vtt parser
   main.py        FastAPI: all routes + serves frontend/ + /api/media/{id}/file + /exports  (Phase D)
   engines/
@@ -57,15 +59,17 @@ backend/
     scene_places365.py       scene stage: Places365 place features                 (Phase 3 C2)
     person_yolo.py           person stage: YOLO11n + ByteTrack (lazy)              (Phase 3 C3)
     face_insightface.py      face stage: InsightFace buffalo_l + cast cluster (lazy)(Phase 3 C4)
+    diarize_pyannote.py      diarize stage: pyannote speaker turns (lazy, HF-gated)  (Phase 4)
 scripts/
   smoke_audio.py   live: vad->transcribe->align (or --subtitle) on real media
   smoke_edit.py    live: edit transcript (fillers/gaps/drop) -> ffmpeg export
   smoke_video.py   live: shot->scene->person->face->profile on real video         (Phase 3)
 frontend/          Phase D web UI (no build step): index.html (React+Babel via CDN) + ui.jsx
                    (Stage Inspector · video player · transcript editor · cast review · timeline)
-tests/             75 tests; conftest.py uses temp DB + AVA_NO_WORKER, drains via /api/jobs/run
+tests/             81 tests; conftest.py uses temp DB + AVA_NO_WORKER, drains via /api/jobs/run
                    test_video_core.py (pure), test_video_pipeline.py (scene/face/profiler+spine),
-                   test_ui_backend.py (media file / job / static serving)
+                   test_ui_backend.py (media file / job / static serving),
+                   test_fusion_phase4.py (token stamping / speaker-cast link + spine)
 ```
 
 WhisperX is cloned for reference in the session scratchpad (not in repo); re-clone if needed:
@@ -107,11 +111,24 @@ face (insightface-buffalo | fake-face, inputs=["person","shot"])
 
 profile.build_profile(media)  # materializes the cast list from the active face run (like document)
   -> characters + character_spans tables (_m3); GET/PATCH/merge/reassign via /api/.../profile/*
+
+# --- fusion (Phase 4), joins audio + video ---
+diarize (pyannote | fake-diarize, inputs=[])
+  -> {kind:"diarization", items:[{id,speaker,start,end}], speakers:[labels], duration}
+
+fusion.build_fusion(media)  # stamps the document from active diarize + scene + face runs
+  -> tokens.speaker_id (max-overlap turn) + tokens.scene_id (covering scene); speakers table
+     (_m4): each diarization speaker linked to the face identity most on-screen while talking
+     (onscreen_ratio flags off-screen voices). POST/GET via /api/.../fusion[/build]
 ```
 
 **`tokens` table (the editable unified model, `_m2`):**
 `id, document_id, idx, kind('word'|'gap'), word, start_s, end_s, score, segment_id, speaker_id, scene_id, ignored, edited`.
 **`speaker_id` and `scene_id` are already present and NULL — Phase 4 fusion fills them.**
+
+**`speakers` table (the audio↔video link, `_m4`):** `id, media_id, speaker_label, identity_key,
+character_id, character_label, speaking_time_s, n_turns, onscreen_ratio, created_at`. Built by
+`fusion.build_fusion` from the active diarize+face runs; rebuilt fresh each fusion run.
 
 **`characters` / `character_spans` tables (the cast list, `_m3`):** `characters(id, media_id,
 source_run_id, identity_key, label, gender, gender_source, n_tracks, screen_time_s,
@@ -200,10 +217,12 @@ personal/non-distributed use. Install for live runs: `pip install ultralytics in
 
 ## 6. Then: Phase 4 (fusion) & Phase 5 (shorts) — pointers
 
-- **A4 fusion + B5 video-aware diarization:** stamp each `tokens.scene_id` (which scene covers
-  the token's time) and `tokens.speaker_id` (pyannote diarization corrected by face presence:
-  constraint relabel → ASD on ≥2-face windows via LR-ASD/Light-ASD or LASER → off-screen flag).
-  pyannote ~2.2× real-time on CPU → wire remote-offload. Tokens columns already exist.
+- **A4 fusion + B5 video-aware diarization:** ✅ DONE (v1, `fusion.py` + `diarize` stage).
+  Stamps `tokens.scene_id` (covering scene) and `tokens.speaker_id` (max-overlap diarization
+  turn), and links each speaker to the face identity most on-screen while talking
+  (`onscreen_ratio` flags off-screen voices). **Still future:** active-speaker lip-sync
+  refinement (LR-ASD/Light-ASD on ≥2-face windows) to disambiguate who's speaking when several
+  faces share the frame, and pyannote remote-offload (~2× real-time on CPU).
 - **D2 cut-aware export upgrade:** once tokens carry `scene_id`, split an EDL run wherever
   consecutive kept tokens cross a scene boundary (don't bridge a real cut). Hook in `export.py`
   `compute_edl`/range building.
@@ -250,7 +269,7 @@ arxiv.org/abs/2205.08249 ; BaSSL — arxiv.org/abs/2201.05277.
 ## 7. Quick commands
 
 ```
-python -m pytest app/tests -q                      # 75 tests, no downloads
+python -m pytest app/tests -q                      # 81 tests, no downloads
 python app/run.py                                  # FastAPI + web UI on :8077 (open in browser)
 python app/scripts/smoke_audio.py "CLIP" --model base
 python app/scripts/smoke_edit.py "CLIP" --model base --drop someword

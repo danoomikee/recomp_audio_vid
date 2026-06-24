@@ -17,8 +17,12 @@ const fmt = (s) => (s == null ? "—" : `${Math.floor(s / 60)}:${String(Math.flo
 const cls = (...a) => a.filter(Boolean).join(" ");
 const PALETTE = ["#5b9dff", "#7ee0a8", "#ffcc66", "#ff9d76", "#c792ea", "#66d9d9", "#f78fb3", "#9ccc65"];
 
-const AUDIO_STAGES = ["vad", "transcribe", "align"];
+const AUDIO_STAGES = ["vad", "transcribe", "align", "diarize"];
 const VIDEO_STAGES = ["shot", "scene", "person", "face"];
+const speakerColor = (label, speakers) => {
+  const i = speakers.findIndex((s) => s.speaker_label === label);
+  return i < 0 ? null : PALETTE[i % PALETTE.length];
+};
 const SIDEBAR_STORAGE_KEY = "ava.sidebarWidth";
 const DEFAULT_SIDEBAR_WIDTH = 360;
 const SIDEBAR_MIN_WIDTH = 260;
@@ -111,15 +115,20 @@ function StagePanel({ stage, schema, activeRun, onRun }) {
 // --- transcript editor (transcript == EDL) ------------------------------------------
 function TranscriptTab({ mediaId, currentTime, seek, toast }) {
   const [doc, setDoc] = useState(null);
+  const [fusion, setFusion] = useState(null);
   const [err, setErr] = useState(null);
   const [maxGap, setMaxGap] = useState(0.3);
   const load = useCallback(() => {
     api("GET", `/api/media/${mediaId}/document`).then(setDoc).catch(() => setDoc(null));
+    api("GET", `/api/media/${mediaId}/fusion`).then(setFusion).catch(() => setFusion(null));
   }, [mediaId]);
   useEffect(() => { load(); }, [load]);
 
   const build = () => api("POST", `/api/media/${mediaId}/document/build`).then(setDoc)
     .catch((e) => setErr(String(e)));
+  const buildFusion = () => api("POST", `/api/media/${mediaId}/fusion/build`)
+    .then((r) => { setFusion(r); load(); toast(`fusion: ${r.tokens_with_speaker} words labelled, ${r.speakers.length} speakers`); })
+    .catch((e) => toast(String(e)));
   const toggle = (t) => api("POST", `/api/media/${mediaId}/document/tokens/${t.id}/ignore`,
     { ignored: !t.ignored }).then((r) => setDoc((d) => ({
       ...d, edl: r.edl,
@@ -149,6 +158,9 @@ function TranscriptTab({ mediaId, currentTime, seek, toast }) {
 
   const kept = (doc.edl || []).reduce((a, [s, e]) => a + (e - s), 0);
   const words = doc.tokens.filter((t) => t.kind === "word");
+  const speakers = (fusion && fusion.speakers) || [];
+  const spkLabel = {};
+  speakers.forEach((s) => { spkLabel[s.speaker_label] = s.character_label || s.speaker_label; });
   return (
     <div>
       <div className="card row" style={{ justifyContent: "space-between", flexWrap: "wrap" }}>
@@ -158,15 +170,28 @@ function TranscriptTab({ mediaId, currentTime, seek, toast }) {
           <button onClick={clamp}>Shorten gaps &gt;</button>
           <input type="number" step="0.05" value={maxGap} style={{ width: 64 }}
             onChange={(e) => setMaxGap(e.target.value)} /> s
+          <button onClick={buildFusion} title="stamp speaker + scene on every word (needs diarize/face)">⛓ Fuse speakers+scenes</button>
         </div>
         <div className="wrap" style={{ alignItems: "center" }}>
           <span className="muted">{words.length} words · {(doc.edl || []).length} ranges · {kept.toFixed(1)}s kept</span>
           <button className="primary" onClick={doExport}>Export clip</button>
         </div>
       </div>
+      {speakers.length > 0 && (
+        <div className="card wrap" style={{ alignItems: "center", gap: 12 }}>
+          {speakers.map((s, i) => (
+            <span key={s.speaker_label} className="row" style={{ gap: 5 }}>
+              <span style={{ width: 10, height: 10, borderRadius: 3, background: PALETTE[i % PALETTE.length] }} />
+              {spkLabel[s.speaker_label]}
+              <span className="muted" style={{ fontSize: 12 }}>{s.speaking_time_s}s</span>
+              {s.onscreen_ratio < 0.5 && <span className="pill" title="rarely on screen while speaking">off-screen</span>}
+            </span>
+          ))}
+        </div>
+      )}
       <div className="card transcript">
         <div className="muted" style={{ fontSize: 12, marginBottom: 8 }}>
-          click a word to cut / restore it · double-click to play from there
+          click a word to cut / restore it · double-click to play from there{speakers.length > 0 ? " · underline = speaker" : ""}
         </div>
         {doc.tokens.map((t) => {
           if (t.kind === "gap") {
@@ -174,8 +199,11 @@ function TranscriptTab({ mediaId, currentTime, seek, toast }) {
             return <span key={t.id} className="gap" title={`gap ${g.toFixed(2)}s`}>{g > 0.4 ? " · " : " "}</span>;
           }
           const playing = currentTime >= t.start_s && currentTime < t.end_s;
-          return <span key={t.id}
+          const color = t.speaker_id ? speakerColor(t.speaker_id, speakers) : null;
+          const title = t.speaker_id ? `${spkLabel[t.speaker_id] || t.speaker_id}${t.scene_id != null ? ` · scene ${t.scene_id}` : ""}` : undefined;
+          return <span key={t.id} title={title}
             className={cls("word", t.ignored && "ignored", playing && "playing")}
+            style={color ? { borderBottom: `2px solid ${color}` } : undefined}
             onClick={() => toggle(t)} onDoubleClick={() => seek(t.start_s)}>{t.word} </span>;
         })}
       </div>
@@ -186,7 +214,14 @@ function TranscriptTab({ mediaId, currentTime, seek, toast }) {
 // --- character cast review ----------------------------------------------------------
 function CastTab({ mediaId, duration, seek, toast }) {
   const [prof, setProf] = useState(null);
-  const load = useCallback(() => api("GET", `/api/media/${mediaId}/profile`).then(setProf).catch(() => setProf(null)), [mediaId]);
+  const [speakBy, setSpeakBy] = useState({});
+  const load = useCallback(() => {
+    api("GET", `/api/media/${mediaId}/profile`).then(setProf).catch(() => setProf(null));
+    api("GET", `/api/media/${mediaId}/fusion`).then((f) => {
+      const m = {}; (f.speakers || []).forEach((s) => { if (s.character_id != null) m[s.character_id] = s; });
+      setSpeakBy(m);
+    }).catch(() => setSpeakBy({}));
+  }, [mediaId]);
   useEffect(() => { load(); }, [load]);
   const build = () => api("POST", `/api/media/${mediaId}/profile/build`).then(setProf).catch((e) => toast(String(e)));
   const setLabel = (c, label) => api("PATCH", `/api/media/${mediaId}/profile/characters/${c.id}/label`, { label }).then(setProf);
@@ -222,6 +257,7 @@ function CastTab({ mediaId, duration, seek, toast }) {
             </div>
             <div className="muted" style={{ fontSize: 12, margin: "6px 0" }}>
               {c.screen_time_s}s on screen · {c.n_tracks} tracks
+              {speakBy[c.id] && <span> · 🗣 {speakBy[c.id].speaking_time_s}s speaking ({speakBy[c.id].speaker_label})</span>}
             </div>
             <div className="timeline" title="presence timeline (click to seek)">
               {(c.timeline || []).map(([s, e], j) => (

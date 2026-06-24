@@ -189,11 +189,40 @@ def _m3_characters(db) -> None:
     )
 
 
+def _m4_speakers(db) -> None:
+    """Phase 4: audio↔video fusion — diarization speakers linked to the visual cast.
+
+    `build_fusion` stamps each token's `speaker_id` (diarization label) and `scene_id` (which
+    scene covers it), then correlates each speaker with the face identity most on-screen while
+    they talk. This table holds that link + speaking stats; a low `onscreen_ratio` flags an
+    off-screen / narrator speaker. Rebuilt fresh on each fusion run (regenerate-forgets-edits).
+    """
+    db.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS speakers (
+            id              INTEGER PRIMARY KEY,
+            media_id        INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
+            speaker_label   TEXT    NOT NULL,        -- diarization label, e.g. SPEAKER_00
+            identity_key    TEXT,                    -- linked face identity (id-N) or NULL
+            character_id    INTEGER,                 -- linked characters.id (optional)
+            character_label TEXT,                    -- display name at fusion time
+            speaking_time_s REAL    NOT NULL DEFAULT 0,
+            n_turns         INTEGER NOT NULL DEFAULT 0,
+            onscreen_ratio  REAL    NOT NULL DEFAULT 0,   -- speaking time linked face is on screen
+            created_at      TEXT    NOT NULL,
+            UNIQUE(media_id, speaker_label)
+        );
+        CREATE INDEX IF NOT EXISTS idx_speakers_media ON speakers(media_id);
+        """
+    )
+
+
 # Append-only. Each entry is (version, sql_or_callable).
 MIGRATIONS: list = [
     (1, _m1_align_models),
     (2, _m2_documents),
     (3, _m3_characters),
+    (4, _m4_speakers),
 ]
 
 

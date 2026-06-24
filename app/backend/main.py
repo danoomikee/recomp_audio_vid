@@ -20,7 +20,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import cache, db as dbmod, document, export, jobs, langreg, profile, registry, settings
+from . import cache, db as dbmod, document, export, fusion, jobs, langreg, profile, registry, settings
 
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
 
@@ -385,6 +385,22 @@ def reassign_character_track(media_id: int, body: ReassignBody):
     db, _ = _require_profile(media_id)
     profile.reassign_track(db, body.source_track_id, body.target_character_id)
     return profile.get_profile(db, media_id)
+
+
+# --- fusion (speaker + scene stamping; speaker↔cast linking) -------------------------
+
+@app.post("/api/media/{media_id}/fusion/build")
+def build_fusion(media_id: int):
+    db = dbmod.get_db()
+    try:
+        return fusion.build_fusion(db, media_id)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
+@app.get("/api/media/{media_id}/fusion")
+def get_fusion(media_id: int):
+    return fusion.get_fusion(dbmod.get_db(), media_id)
 
 
 class ExportBody(BaseModel):
