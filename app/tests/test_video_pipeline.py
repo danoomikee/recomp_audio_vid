@@ -81,6 +81,10 @@ def test_video_stages_registered(client):
         assert stage in stages
     assert stages["scene"]["engines"]["scene-histogram"]["inputs"] == ["shot"]
     assert stages["scene"]["engines"]["scene-clip"]["inputs"] == ["shot"]   # recommended default
+    assert stages["scene"]["engines"]["scene-places365"]["inputs"] == ["shot"]
+    # every scene engine exposes the shared grouping knob (osg | centroid)
+    clip_cfg = {f["key"]: f for f in stages["scene"]["engines"]["scene-clip"]["config"]}
+    assert clip_cfg["grouping"]["options"] == ["osg", "centroid"]
     assert stages["person"]["engines"]["yolo-bytetrack"]["inputs"] == ["shot"]
     assert stages["face"]["engines"]["insightface-buffalo"]["inputs"] == ["person", "shot"]
     # availability is a bool regardless of whether the heavy model is installed

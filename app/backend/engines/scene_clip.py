@@ -1,7 +1,8 @@
 """Scene grouping — CLIP-embedding engine (roadmap §5, stage C2). **Recommended default.**
 
-Each shot is embedded by mean-pooling CLIP image features over a few sampled frames, then
-`group_shots_into_scenes` (centroid-linkage) merges consecutive shots that share a setting.
+Each shot is embedded by mean-pooling CLIP image features over a few sampled frames, then the
+shared grouping algorithm (`osg` by default, `centroid` optional) merges consecutive shots
+that share a setting.
 
 Why CLIP over the HSV-histogram fallback: CLIP encodes *semantic* scene content, so two camera
 angles of the same room (a podcast back-and-forth) land close together while genuinely
@@ -17,7 +18,7 @@ from __future__ import annotations
 import importlib.util
 
 from .base import Field
-from .video_core import group_shots_into_scenes, sample_times, scenes_from_assignment
+from .video_core import assign_scenes, sample_times, scene_grouping_fields, scenes_from_assignment
 
 
 class SceneCLIP:
@@ -38,8 +39,9 @@ class SceneCLIP:
                   help="open_clip pretrained tag (e.g. openai, laion2b_s34b_b79k)."),
             Field("samples_per_shot", "Frames sampled per shot", "int", 3, min=1, max=15),
             Field("threshold", "Similarity threshold", "float", 0.8, min=0.1, max=0.99,
-                  help="Cosine similarity (CLIP space) above which a shot joins the current "
-                       "scene. Higher = more, finer scenes."),
+                  help="Centroid grouping only: cosine similarity (CLIP space) above which a "
+                       "shot joins the current scene."),
+            *scene_grouping_fields(),
         ]
 
     def run(self, ctx, media: dict, config: dict, inputs: dict) -> dict:
@@ -53,7 +55,6 @@ class SceneCLIP:
         model_name = str(config.get("model", "ViT-B-32"))
         pretrained = str(config.get("pretrained", "openai"))
         n_samples = int(config.get("samples_per_shot", 3))
-        threshold = float(config.get("threshold", 0.8))
         device = (ctx.settings or {}).get("device", "cpu")
 
         ctx.report(f"loading CLIP {model_name}/{pretrained}", 0.02)
@@ -75,7 +76,11 @@ class SceneCLIP:
         finally:
             cap.release()
 
-        scene_of = group_shots_into_scenes(embeddings, threshold)
+        scene_of = assign_scenes(
+            embeddings, grouping=str(config.get("grouping", "osg")),
+            threshold=float(config.get("threshold", 0.8)),
+            num_scenes=int(config.get("num_scenes", 0)),
+            penalty=float(config.get("osg_penalty", 0.3)))
         items = scenes_from_assignment(shots, scene_of)
         ctx.report(f"{len(items)} scenes from {len(shots)} shots", 1.0)
         return {"kind": "scenes", "items": items, "duration": duration}

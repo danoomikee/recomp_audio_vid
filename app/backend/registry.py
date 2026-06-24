@@ -13,6 +13,7 @@ from .engines import (
     person_yolo,
     scene_clip,
     scene_histogram,
+    scene_places365,
     shot_pyscenedetect,
     subtitle_import,
     transcribe_fasterwhisper,
@@ -31,7 +32,7 @@ def register(engine: Engine) -> None:
 def load_builtin() -> None:
     for module in (fakes, vad_silero, transcribe_fasterwhisper, subtitle_import,
                    align_whisperx, shot_pyscenedetect, scene_histogram, scene_clip,
-                   person_yolo, face_insightface):
+                   scene_places365, person_yolo, face_insightface):
         for engine in module.builtin_engines():
             register(engine)
 

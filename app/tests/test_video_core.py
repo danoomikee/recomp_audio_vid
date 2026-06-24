@@ -142,6 +142,46 @@ def test_scenes_from_assignment_spans_shots():
     assert items[0]["n_shots"] == 2
 
 
+# --- Optimal Sequential Grouping (DP) -----------------------------------------------
+
+def test_osg_finds_two_clean_groups():
+    A, B = [1.0, 0.0], [0.0, 1.0]
+    out = vc.optimal_sequential_grouping([A, A, A, B, B], penalty=0.5)
+    assert out == [0, 0, 0, 1, 1]                              # globally optimal split at A/B
+
+
+def test_osg_penalty_controls_granularity():
+    A, B = [1.0, 0.0], [0.0, 1.0]
+    seq = [A, A, A, B, B]
+    # huge penalty -> one scene; tiny penalty -> split
+    assert vc.optimal_sequential_grouping(seq, penalty=10.0) == [0, 0, 0, 0, 0]
+    assert vc.optimal_sequential_grouping(seq, penalty=0.1) == [0, 0, 0, 1, 1]
+
+
+def test_osg_does_not_chain_distinct_shots():
+    embs = [[1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 0, 0]]
+    assert vc.optimal_sequential_grouping(embs, penalty=0.3) == [0, 1, 2, 3]
+
+
+def test_osg_fixed_num_scenes():
+    A, B = [1.0, 0.0], [0.0, 1.0]
+    out = vc.optimal_sequential_grouping([A, A, A, B, B], num_scenes=2)
+    assert out == [0, 0, 0, 1, 1]                              # forced 2 scenes, optimal boundary
+    assert len(set(vc.optimal_sequential_grouping([A, A, A, B, B], num_scenes=3))) == 3
+
+
+def test_osg_single_and_empty():
+    assert vc.optimal_sequential_grouping([[1, 0]]) == [0]
+    assert vc.optimal_sequential_grouping([]) == []
+
+
+def test_assign_scenes_dispatch():
+    A, B = [1.0, 0.0], [0.0, 1.0]
+    seq = [A, A, B]
+    assert vc.assign_scenes(seq, grouping="osg", penalty=0.1) == [0, 0, 1]
+    assert vc.assign_scenes(seq, grouping="centroid", threshold=0.5) == [0, 0, 1]
+
+
 # --- tracker output -> shot-bounded tracks ------------------------------------------
 
 def _det(t, tid, box, conf=0.9):

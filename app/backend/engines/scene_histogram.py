@@ -1,8 +1,8 @@
 """Scene grouping — HSV-histogram engine (roadmap §5, stage C2).
 
 A cheap, zero-download scene grouper: each shot is embedded by an averaged HSV colour
-histogram of a few sampled frames, then `group_shots_into_scenes` (centroid-linkage) merges
-visually-consistent consecutive shots into scenes.
+histogram of a few sampled frames, then the shared grouping algorithm (`osg` by default)
+merges visually-consistent consecutive shots into scenes.
 
 **This is the fallback engine.** Colour histograms are a weak "place" descriptor — different
 locations with similar palettes look alike, and a clearly different (e.g. much darker) scene
@@ -15,7 +15,7 @@ from __future__ import annotations
 import importlib.util
 
 from .base import Field
-from .video_core import group_shots_into_scenes, sample_times, scenes_from_assignment
+from .video_core import assign_scenes, sample_times, scene_grouping_fields, scenes_from_assignment
 
 
 class SceneHistogram:
@@ -32,10 +32,11 @@ class SceneHistogram:
             Field("samples_per_shot", "Frames sampled per shot", "int", 3, min=1, max=15,
                   help="More frames = steadier shot embedding, slower."),
             Field("threshold", "Similarity threshold", "float", 0.7, min=0.1, max=0.99,
-                  help="Cosine similarity above which a shot joins the current scene. Higher = "
-                       "more scenes. Histograms run high, so this sits above the CLIP default."),
+                  help="Centroid grouping only: cosine similarity above which a shot joins the "
+                       "current scene. Histograms run high, so this sits above the CLIP default."),
             Field("hist_bins", "Histogram bins/channel", "int", 8, min=4, max=32),
             Field("downscale_to", "Downscale longest side (px)", "int", 320, min=64, max=1280),
+            *scene_grouping_fields(),
         ]
 
     def _shot_embedding(self, cap, cv2, np, shot, n_samples, bins, downscale_to):
@@ -80,7 +81,10 @@ class SceneHistogram:
         finally:
             cap.release()
 
-        scene_of = group_shots_into_scenes(embeddings, threshold)
+        scene_of = assign_scenes(
+            embeddings, grouping=str(config.get("grouping", "osg")), threshold=threshold,
+            num_scenes=int(config.get("num_scenes", 0)),
+            penalty=float(config.get("osg_penalty", 0.3)))
         items = scenes_from_assignment(shots, scene_of)
         ctx.report(f"{len(items)} scenes from {len(shots)} shots", 1.0)
         return {"kind": "scenes", "items": items, "duration": duration}

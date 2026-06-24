@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import math
 
+from .base import Field
+
 
 # --- geometry -----------------------------------------------------------------------
 
@@ -191,6 +193,116 @@ def group_shots_into_scenes(embeddings, threshold: float = 0.6):
             count = 1
         scene_of.append(scene)
     return scene_of
+
+
+def optimal_sequential_grouping(embeddings, num_scenes: int = 0, penalty: float = 0.3):
+    """Globally-optimal contiguous shot→scene grouping by dynamic programming (OSG).
+
+    After Rotman, Porat & Ashour (IEEE ISM 2016): rather than greedily linking shots, find the
+    partition into contiguous scenes that minimises total within-scene distortion. Each scene's
+    cost is its centroid distortion `Σ_i (1 − cos(emb_i, centroid))`; with L2-normalized
+    embeddings this equals `blocklen − ‖Σ emb‖`, computed in O(1) from prefix sums — so the DP
+    is O(n²·d). Globally optimal and contiguous, so it cannot chain the whole video into one
+    scene the way greedy linkage can.
+
+    `num_scenes>0` fixes the scene count (classic OSG DP[k][i]); otherwise the number of scenes
+    is chosen automatically by a per-scene `penalty` (higher → fewer scenes), a more intuitive
+    knob than a cosine threshold. Returns `scene_of[i]` (0-based ids).
+    """
+    n = len(embeddings)
+    if n == 0:
+        return []
+    if n == 1:
+        return [0]
+    embs = [l2_normalize(e) for e in embeddings]
+    d = len(embs[0])
+    prefix = [[0.0] * d]
+    for e in embs:
+        prefix.append([prefix[-1][k] + e[k] for k in range(d)])
+
+    def block_cost(a, b):  # inclusive [a, b]: blocklen − ‖Σ emb‖
+        seglen = b - a + 1
+        norm = math.sqrt(sum((prefix[b + 1][k] - prefix[a][k]) ** 2 for k in range(d)))
+        return seglen - norm
+
+    if num_scenes and num_scenes > 0:
+        bounds = _osg_fixed_k(block_cost, n, min(int(num_scenes), n))
+    else:
+        bounds = _osg_penalized(block_cost, n, penalty)
+    scene_of = [0] * n
+    for sid, (a, b) in enumerate(bounds):
+        for x in range(a, b + 1):
+            scene_of[x] = sid
+    return scene_of
+
+
+def _osg_penalized(block_cost, n, penalty):
+    inf = float("inf")
+    dp = [inf] * (n + 1)
+    prev = [-1] * (n + 1)
+    dp[0] = 0.0
+    for i in range(1, n + 1):
+        for j in range(i):
+            c = dp[j] + block_cost(j, i - 1) + penalty
+            if c < dp[i]:
+                dp[i], prev[i] = c, j
+    return _backtrack(prev, n)
+
+
+def _osg_fixed_k(block_cost, n, k):
+    inf = float("inf")
+    dp = [[inf] * (n + 1) for _ in range(k + 1)]
+    prev = [[-1] * (n + 1) for _ in range(k + 1)]
+    dp[0][0] = 0.0
+    for kk in range(1, k + 1):
+        for i in range(kk, n + 1):
+            for j in range(kk - 1, i):
+                if dp[kk - 1][j] == inf:
+                    continue
+                c = dp[kk - 1][j] + block_cost(j, i - 1)
+                if c < dp[kk][i]:
+                    dp[kk][i], prev[kk][i] = c, j
+    bounds = []
+    i, kk = n, k
+    while kk > 0:
+        j = prev[kk][i]
+        bounds.append((j, i - 1))
+        i, kk = j, kk - 1
+    bounds.reverse()
+    return bounds
+
+
+def _backtrack(prev, n):
+    bounds = []
+    i = n
+    while i > 0:
+        j = prev[i]
+        bounds.append((j, i - 1))
+        i = j
+    bounds.reverse()
+    return bounds
+
+
+def scene_grouping_fields() -> list:
+    """Config fields shared by every scene engine (the grouping algorithm + its knobs)."""
+    return [
+        Field("grouping", "Grouping algorithm", "enum", "osg", options=["osg", "centroid"],
+              help="osg = globally-optimal dynamic programming (recommended); "
+                   "centroid = fast greedy single-pass."),
+        Field("num_scenes", "Number of scenes", "int", 0, min=0, max=500,
+              help="OSG only. 0 = auto (chosen by penalty); set >0 to force a scene count."),
+        Field("osg_penalty", "OSG penalty", "float", 0.3, min=0.0, max=10.0,
+              help="OSG auto mode. Min distortion reduction to justify a new scene; "
+                   "higher = fewer, coarser scenes. Lower it if scenes are under-split."),
+    ]
+
+
+def assign_scenes(embeddings, grouping: str = "osg", threshold: float = 0.6,
+                  num_scenes: int = 0, penalty: float = 0.3):
+    """Dispatch to the chosen grouping algorithm (shared by all scene engines)."""
+    if grouping == "centroid":
+        return group_shots_into_scenes(embeddings, threshold)
+    return optimal_sequential_grouping(embeddings, num_scenes, penalty)
 
 
 def scenes_from_assignment(shots, scene_of):

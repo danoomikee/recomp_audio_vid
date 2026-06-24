@@ -59,6 +59,12 @@ def main() -> None:
     ap.add_argument("--downscale", type=int, default=0, help="0 = auto")
     ap.add_argument("--frame-skip", type=int, default=0)
     ap.add_argument("--sample-fps", type=float, default=4.0, help="person/face sample rate")
+    ap.add_argument("--scene-engine", default="auto",
+                    choices=["auto", "scene-clip", "scene-places365", "scene-histogram"],
+                    help="auto = clip > places365 > histogram (by availability)")
+    ap.add_argument("--grouping", default="osg", choices=["osg", "centroid"],
+                    help="scene grouping algorithm")
+    ap.add_argument("--num-scenes", type=int, default=0, help="OSG: force scene count (0=auto)")
     ap.add_argument("--shot-only", action="store_true", help="stop after shot detection")
     args = ap.parse_args()
 
@@ -88,16 +94,22 @@ def main() -> None:
         print("\nOK — shot detection ran on real video.")
         return
 
-    # Prefer the CLIP scene grouper (semantic, separates real place changes); fall back to
-    # the HSV histogram engine if open_clip isn't installed.
-    scene_engine = ("scene-clip" if registry.get_engine("scene", "scene-clip").available()
-                    else "scene-histogram")
-    print(f"Grouping shots into scenes ({scene_engine})...")
-    scenes = _run_stage(db, media_id, "scene", scene_engine, {})
+    # Pick a scene descriptor. auto = best available: CLIP (semantic) > Places365 (place
+    # features) > HSV histogram (zero-download fallback).
+    if args.scene_engine == "auto":
+        scene_engine = next(
+            (e for e in ("scene-clip", "scene-places365", "scene-histogram")
+             if registry.get_engine("scene", e).available()), "scene-histogram")
+    else:
+        scene_engine = args.scene_engine
+    print(f"Grouping shots into scenes ({scene_engine}, grouping={args.grouping})...")
+    scenes = _run_stage(db, media_id, "scene", scene_engine,
+                        {"grouping": args.grouping, "num_scenes": args.num_scenes})
     _show("scenes", scenes["items"],
           lambda s: f"scene {s['idx']}: [{s['start']:.2f}-{s['end']:.2f}]  shots {s['shots']}")
     if scene_engine == "scene-histogram":
-        print("  (tip: `pip install open_clip_torch` for semantic CLIP scene grouping)")
+        print("  (tip: `pip install open_clip_torch` (CLIP) or torchvision (Places365) "
+              "for semantic scene grouping)")
 
     if registry.get_engine("person", "yolo-bytetrack").available():
         print("Detecting + tracking people (YOLO11n + ByteTrack)...")
