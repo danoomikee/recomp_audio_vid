@@ -88,10 +88,16 @@ def main() -> None:
         print("\nOK — shot detection ran on real video.")
         return
 
-    print("Grouping shots into scenes (HSV histogram)...")
-    scenes = _run_stage(db, media_id, "scene", "scene-histogram", {})
+    # Prefer the CLIP scene grouper (semantic, separates real place changes); fall back to
+    # the HSV histogram engine if open_clip isn't installed.
+    scene_engine = ("scene-clip" if registry.get_engine("scene", "scene-clip").available()
+                    else "scene-histogram")
+    print(f"Grouping shots into scenes ({scene_engine})...")
+    scenes = _run_stage(db, media_id, "scene", scene_engine, {})
     _show("scenes", scenes["items"],
           lambda s: f"scene {s['idx']}: [{s['start']:.2f}-{s['end']:.2f}]  shots {s['shots']}")
+    if scene_engine == "scene-histogram":
+        print("  (tip: `pip install open_clip_torch` for semantic CLIP scene grouping)")
 
     if registry.get_engine("person", "yolo-bytetrack").available():
         print("Detecting + tracking people (YOLO11n + ByteTrack)...")

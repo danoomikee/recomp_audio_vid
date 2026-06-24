@@ -153,6 +153,63 @@ def total_span(spans) -> float:
     return round(sum(e - s for s, e in coalesce_spans(spans)), 3)
 
 
+# --- shot -> scene grouping ---------------------------------------------------------
+
+def sample_times(start, end, n):
+    """`n` evenly interior-spaced sample timestamps within [start, end)."""
+    if n <= 1 or end <= start:
+        return [(start + end) / 2.0]
+    step = (end - start) / (n + 1)
+    return [start + step * (k + 1) for k in range(n)]
+
+
+def group_shots_into_scenes(embeddings, threshold: float = 0.6):
+    """Assign each shot to a contiguous scene by *centroid-linkage* clustering.
+
+    A shot joins the current scene when its cosine similarity to the scene's running mean
+    embedding (centroid) is ≥ `threshold`; otherwise it opens a new scene. Scenes are
+    contiguous spans of consecutive shots by construction, and the comparison is against the
+    *whole scene so far* (not just the previous shot) — so it does NOT chain the way a
+    single-linkage window does (which collapsed real footage into one scene). With a semantic
+    embedding (CLIP) this merges same-place shots — e.g. a podcast cutting between two cameras
+    in one room — and splits genuinely different places. Returns `scene_of[i]` (0-based ids).
+    """
+    if not embeddings:
+        return []
+    scene_of = [0]
+    centroid_sum = list(embeddings[0])
+    count = 1
+    scene = 0
+    for emb in embeddings[1:]:
+        centroid = [c / count for c in centroid_sum]
+        if cosine_similarity(emb, centroid) >= threshold:
+            centroid_sum = [s + x for s, x in zip(centroid_sum, emb)]
+            count += 1
+        else:
+            scene += 1
+            centroid_sum = list(emb)
+            count = 1
+        scene_of.append(scene)
+    return scene_of
+
+
+def scenes_from_assignment(shots, scene_of):
+    """Turn per-shot scene ids into scene items spanning their shots' time range."""
+    scenes: dict = {}
+    for sh, sid in zip(shots, scene_of):
+        sc = scenes.setdefault(sid, {"shots": [], "start": sh["start"], "end": sh["end"]})
+        sc["shots"].append(sh["idx"])
+        sc["start"] = min(sc["start"], sh["start"])
+        sc["end"] = max(sc["end"], sh["end"])
+    items = []
+    for new_idx, sid in enumerate(sorted(scenes)):
+        sc = scenes[sid]
+        items.append({"id": f"scene-{new_idx}", "type": "scene", "idx": new_idx,
+                      "start": round(sc["start"], 3), "end": round(sc["end"], 3),
+                      "shots": sc["shots"], "n_shots": len(sc["shots"])})
+    return items
+
+
 # --- tracker output → shot-bounded tracks -------------------------------------------
 
 def split_tracks_by_shot(detections, shots):

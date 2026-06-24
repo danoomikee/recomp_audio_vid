@@ -151,7 +151,7 @@ model-download runs** (YOLO/InsightFace) once the editor UI exists to view resul
 | Stage | Engine(s) | inputs | Emits | Status |
 |---|---|---|---|---|
 | `shot` (C1) | `pyscenedetect` (content/adaptive; auto-downscale/min-shot/frame-skip) · `fake-shots` | [] | `{kind:"shots", items:[{id,idx,start,end,start_frame,end_frame}], duration, fps}` | ✅ real roundtrip tested |
-| `scene` (C2) | `scene-histogram` (HSV-hist embedding + `group_shots_into_scenes`) · `fake-scenes` | ["shot"] | `{kind:"scenes", items:[{id,idx,start,end,shots:[],n_shots}], duration}` | ✅ real merge tested (b/w/b→1 scene) |
+| `scene` (C2) | `scene-clip` (CLIP embed, **recommended default**) · `scene-histogram` (HSV fallback) · `fake-scenes`; centroid-linkage `group_shots_into_scenes` | ["shot"] | `{kind:"scenes", items:[{id,idx,start,end,shots:[],n_shots}], duration}` | ✅ real split tested (b/w/b→3 scenes); CLIP path owner-run |
 | `person` (C3) | `yolo-bytetrack` (YOLO11n+ByteTrack, self-decoded frames @ sample_fps) · `fake-person` | ["shot"] | `{kind:"person_tracks", items:[{id,track_id,shot_idx,start,end,n,box,frames:[{t,box,conf}]}], duration, fps}` | ✅ fakes; model run pending |
 | `face` (C4) | `insightface-buffalo` (buffalo_l ONNX; embedding+gender+age; cosine cast-cluster, review flag) · `fake-face` | ["person","shot"] | `{kind:"face_tracks", items:[{id,person_track_id,identity_id,gender,gender_conf,age,review,embedding,...}], identities:[...], duration}` | ✅ fakes; model run pending |
 | `character` (C5) | **profiler module** `profile.py` (not a swappable engine — mirrors `document.py`) | active `face` run | typed tables `characters` + `character_spans` (`_m3`); presence timeline, gender vote, screen time | ✅ build/edit/merge/reassign tested |
@@ -164,9 +164,14 @@ model-download runs** (YOLO/InsightFace) once the editor UI exists to view resul
 - **Shared pure core `engines/video_core.py`** (mirrors `alignment_core.py`): IoU/containment,
   cosine, `cluster_embeddings` (greedy, review-margin flag), `weighted_vote`, `coalesce_spans`/
   `total_span`, `split_tracks_by_shot` (identity must not cross a cut). All unit-tested.
-- **Two-level structure satisfied:** `shot` = cuts (PySceneDetect); `scene` = recurring-setting
-  groups (`group_shots_into_scenes`: interval-extension over a similarity window → podcast
-  A/B/A/B back-and-forth collapses to one scene; verified on real b/w/b frames).
+- **Two-level structure satisfied:** `shot` = cuts (PySceneDetect); `scene` = same-place groups.
+  `group_shots_into_scenes` is **centroid-linkage** (a shot joins the current scene if cosine
+  sim to the scene's running-mean embedding ≥ threshold; contiguous; chaining-free — the old
+  single-linkage window collapsed real footage into 1 scene). Default embedding is **CLIP**
+  (`scene-clip`), since HSV histograms can't separate obviously-different places (validated:
+  a dark "different scene" still merged under HSV; a 9-person/2-scene clip → 1 scene). HSV kept
+  as a zero-download fallback. **Research-backed next steps (owner asked):** Places365 "place"
+  features as the background descriptor + Optimal Sequential Grouping (DP) — see §8.
 - **C3 self-decodes frames** with OpenCV at `sample_fps` (exact timestamps) and calls
   `model.track(frame, persist=True)`; tracks then split at shot boundaries.
 - **C4 attaches one face per person box** (`pick_face_for_person` by containment), summarizes a
@@ -202,10 +207,48 @@ personal/non-distributed use. Install for live runs: `pip install ultralytics in
 
 ---
 
+## 8. Scene-detection research roadmap (owner-requested; "background context")
+
+Scene segmentation (shot→scene) is well-studied. Two orthogonal axes; we have the cheap end
+of each and should climb both:
+
+**(a) Shot representation — the "background/place" descriptor:**
+- HSV histogram (`scene-histogram`) — weak; conflates different places with similar palettes.
+- CLIP image features (`scene-clip`, current default) — semantic, separates places well.
+- **Places365-trained CNN features** — purpose-built *place/scene* descriptor; this is the
+  "place" stream in LGSS (Rao et al., CVPR 2020). ResNet18-Places365 is small + CPU-friendly.
+  Strongest single "background" feature; worth adding as `scene-places365` (torchvision +
+  ~45MB weights). Self-supervised shot embeddings (ShotCoL CVPR'21, BaSSL '22) are SOTA but
+  need their pretrained models.
+
+**(b) Grouping algorithm (over a shot similarity/distance matrix):**
+- Greedy centroid-linkage (current) — simple, local, can mis-split on outlier shots.
+- **Optimal Sequential Grouping (OSG)** — Rotman et al. (IEEE ISM 2016): a *parameter-free*
+  dynamic-programming method that finds the block-diagonal of the shot-distance matrix with
+  lowest intra-scene cost → globally optimal contiguous scenes, no chaining. **No new
+  dependency** (pure DP over the cosine matrix we already build). Recommended next upgrade;
+  add as a `grouping` knob (`centroid` | `osg`). Learnable OSG (Rotman 2022) extends it.
+
+**(c) Multimodal (the SOTA direction):** LGSS fuses **place + cast + action + audio** per shot
+and detects scene boundaries from all four. We are uniquely positioned: `face`/cast (C4) and
+audio (Phase 1) already exist — a future fusion scene engine can score a boundary where place,
+on-screen cast, AND audio all change. Natural Phase-4 tie-in.
+
+Refs: LGSS — arxiv.org/abs/2004.02678 ; OSG — IBM Research / ISM 2016, Learnable OSG
+arxiv.org/abs/2205.08249 ; BaSSL — arxiv.org/abs/2201.05277.
+
+---
+
 ## 7. Quick commands
 
 ```
-python -m pytest app/tests -q                      # 29 tests, no downloads
+python -m pytest app/tests -q                      # 65 tests, no downloads
+python app/run.py                                  # FastAPI on :8077 (worker auto-starts)
+python app/scripts/smoke_audio.py "CLIP" --model base
+python app/scripts/smoke_edit.py "CLIP" --model base --drop someword
+python app/scripts/smoke_audio.py "AUDIO" --subtitle file.srt --language am   # Amharic path
+python app/scripts/smoke_video.py "CLIP.mp4"                                  # full video chain
+python app/scripts/smoke_video.py "CLIP.mp4" --detector adaptive --threshold 3
 python app/run.py                                  # FastAPI on :8077 (worker auto-starts)
 python app/scripts/smoke_audio.py "CLIP" --model base
 python app/scripts/smoke_edit.py "CLIP" --model base --drop someword

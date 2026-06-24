@@ -103,6 +103,45 @@ def test_total_span_no_double_count():
     assert vc.total_span([(0, 2), (1, 3)]) == 3.0             # overlap counted once
 
 
+# --- shot -> scene grouping (centroid-linkage) --------------------------------------
+
+def test_sample_times_interior_even_spacing():
+    assert vc.sample_times(0.0, 4.0, 3) == [1.0, 2.0, 3.0]
+    assert vc.sample_times(0.0, 4.0, 1) == [2.0]              # single -> midpoint
+
+
+def test_group_shots_merges_similar_splits_different():
+    A1, A2, A3 = [1.0, 0.1], [0.95, 0.15], [0.9, 0.2]         # same place, mutually similar
+    B = [0.0, 1.0]                                            # clearly different place
+    assert vc.group_shots_into_scenes([A1, A2, A3, B], threshold=0.8) == [0, 0, 0, 1]
+
+
+def test_group_shots_podcast_same_room_is_one_scene():
+    # two camera angles of ONE room are SIMILAR (not orthogonal) -> a single scene
+    X, Y = [1.0, 0.8], [0.8, 1.0]
+    assert vc.group_shots_into_scenes([X, Y, X, Y], threshold=0.8) == [0, 0, 0, 0]
+
+
+def test_group_shots_does_not_chain():
+    # a long run of mutually-DISSIMILAR shots must NOT collapse into one scene
+    embs = [[1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 0, 0]]
+    assert vc.group_shots_into_scenes(embs, threshold=0.6) == [0, 1, 2, 3]
+
+
+def test_group_shots_single_and_empty():
+    assert vc.group_shots_into_scenes([[1, 0]], threshold=0.6) == [0]
+    assert vc.group_shots_into_scenes([], threshold=0.6) == []
+
+
+def test_scenes_from_assignment_spans_shots():
+    shots = [{"idx": 0, "start": 0.0, "end": 2.0}, {"idx": 1, "start": 2.0, "end": 4.0},
+             {"idx": 2, "start": 4.0, "end": 6.0}]
+    items = vc.scenes_from_assignment(shots, [0, 0, 1])
+    assert [(s["start"], s["end"], s["shots"]) for s in items] == [
+        (0.0, 4.0, [0, 1]), (4.0, 6.0, [2])]
+    assert items[0]["n_shots"] == 2
+
+
 # --- tracker output -> shot-bounded tracks ------------------------------------------
 
 def _det(t, tid, box, conf=0.9):

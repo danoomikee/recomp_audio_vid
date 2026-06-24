@@ -92,9 +92,10 @@ def test_pyscenedetect_finds_hard_cut(client, tmp_path):
 
 @pytest.mark.skipif(not (_HAS_FFMPEG and _HAS_SCENEDETECT),
                     reason="needs ffmpeg + scenedetect")
-def test_scene_histogram_merges_recurring_setting(client, tmp_path):
-    # black -> white -> black: 3 shots, but the two black shots are the same "setting",
-    # so the real histogram grouper should fold all three into ONE scene (the podcast case).
+def test_scene_histogram_splits_distinct_settings(client, tmp_path):
+    # black -> white -> black: 3 visually distinct, mutually-dissimilar shots. Centroid-linkage
+    # must NOT collapse them (the bug we fixed) -> three separate scenes. (Non-adjacent blacks
+    # can't merge: a scene is a CONTIGUOUS span of shots.)
     src = tmp_path / "bwb.mp4"
     subprocess.run(
         ["ffmpeg", "-y",
@@ -115,11 +116,11 @@ def test_scene_histogram_merges_recurring_setting(client, tmp_path):
 
     r = client.post(f"/api/media/{mid}/stages/scene/run",
                     json={"engine": "scene-histogram",
-                          "config": {"threshold": 0.6, "lookback": 2, "samples_per_shot": 2}})
+                          "config": {"threshold": 0.7, "samples_per_shot": 2}})
     assert r.status_code == 200, r.text
     client.post("/api/jobs/run")
     res = client.get(f"/api/media/{mid}/stages/scene").json()
     assert res["active_run"]["status"] == "done", res["active_run"]
     scenes = res["output"]["items"]
-    assert len(scenes) == 1                          # the two black shots recur -> one scene
-    assert scenes[0]["shots"] == [0, 1, 2]
+    assert len(scenes) == 3                          # distinct settings -> not collapsed
+    assert [s["shots"] for s in scenes] == [[0], [1], [2]]

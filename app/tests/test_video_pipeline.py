@@ -10,39 +10,8 @@ import pytest
 
 from backend import profile
 from backend.engines import face_insightface as fi
-from backend.engines import scene_histogram as sh
 
-
-# --- C2: scene grouping (pure) ------------------------------------------------------
-
-def test_group_shots_podcast_abab_is_one_scene():
-    A, B, C = [1, 0, 0], [0, 1, 0], [0, 0, 1]
-    # A/B/A/B back-and-forth (one conversation) then a different setting C/C
-    scene_of = sh.group_shots_into_scenes([A, B, A, B, C, C], threshold=0.6, lookback=3)
-    assert scene_of == [0, 0, 0, 0, 1, 1]
-
-
-def test_group_shots_single_and_unrelated():
-    assert sh.group_shots_into_scenes([[1, 0]], threshold=0.6, lookback=3) == [0]
-    # two dissimilar adjacent shots -> two scenes
-    assert sh.group_shots_into_scenes([[1, 0], [0, 1]], threshold=0.6, lookback=3) == [0, 1]
-
-
-def test_group_shots_respects_lookback_window():
-    A, X = [1, 0], [0, 1]
-    # A ... A separated by 3 unrelated shots; lookback=2 can't bridge -> separate scenes
-    seq = [A, X, X, X, A]
-    out = sh.group_shots_into_scenes(seq, threshold=0.6, lookback=2)
-    assert out[0] == 0 and out[4] != 0
-
-
-def test_scenes_from_assignment_spans_shots():
-    shots = [{"idx": 0, "start": 0.0, "end": 2.0}, {"idx": 1, "start": 2.0, "end": 4.0},
-             {"idx": 2, "start": 4.0, "end": 6.0}]
-    items = sh.scenes_from_assignment(shots, [0, 0, 1])
-    assert [(s["start"], s["end"], s["shots"]) for s in items] == [
-        (0.0, 4.0, [0, 1]), (4.0, 6.0, [2])]
-    assert items[0]["n_shots"] == 2
+# Scene-grouping pure logic (centroid-linkage) is covered in test_video_core.py.
 
 
 # --- C4: face helpers (pure) --------------------------------------------------------
@@ -111,6 +80,7 @@ def test_video_stages_registered(client):
     for stage in ("scene", "person", "face"):
         assert stage in stages
     assert stages["scene"]["engines"]["scene-histogram"]["inputs"] == ["shot"]
+    assert stages["scene"]["engines"]["scene-clip"]["inputs"] == ["shot"]   # recommended default
     assert stages["person"]["engines"]["yolo-bytetrack"]["inputs"] == ["shot"]
     assert stages["face"]["engines"]["insightface-buffalo"]["inputs"] == ["person", "shot"]
     # availability is a bool regardless of whether the heavy model is installed
