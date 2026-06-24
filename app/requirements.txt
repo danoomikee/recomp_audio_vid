@@ -1,0 +1,15 @@
+# --- Phase 0 spine (current) ---
+fastapi
+uvicorn[standard]
+
+# Dev / test
+pytest
+httpx            # FastAPI TestClient
+
+# --- Added per phase as real engines land (not installed yet) ---
+# Phase 1 audio:   faster-whisper  ctranslate2  torch  torchaudio  transformers
+#                  soundfile  silero-vad  (Parakeet via nemo/parakeet-mlx optional)
+# Phase 3 video:   pyscenedetect  opencv-python  ultralytics  onnxruntime
+#                  insightface  norfair  places365 weights
+# Phase 4 audio:   pyannote.audio   (Light-ASD / LASER checkpoints for ASD)
+# Export:          ffmpeg (system binary)

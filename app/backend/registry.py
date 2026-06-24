@@ -1,0 +1,59 @@
+"""Stage / engine registry — the declarative source for the Stage Inspector.
+
+`schema()` is what the frontend reads to render, per stage, the list of engines and
+each engine's config fields (roadmap §3.1). Engines self-describe their upstream
+dependencies via `engine.inputs`.
+"""
+from __future__ import annotations
+
+from .engines import fakes
+from .engines.base import Engine
+
+# stage -> { engine_id -> Engine }
+_STAGES: dict[str, dict[str, Engine]] = {}
+
+
+def register(engine: Engine) -> None:
+    _STAGES.setdefault(engine.stage, {})[engine.id] = engine
+
+
+def load_builtin() -> None:
+    for engine in fakes.builtin_engines():
+        register(engine)
+
+
+def stages() -> list[str]:
+    return sorted(_STAGES)
+
+
+def engines(stage: str) -> dict:
+    return _STAGES.get(stage, {})
+
+
+def get_engine(stage: str, engine_id: str) -> Engine:
+    try:
+        return _STAGES[stage][engine_id]
+    except KeyError as exc:
+        raise KeyError(f"no engine '{engine_id}' for stage '{stage}'") from exc
+
+
+def schema() -> dict:
+    """{stage: {"inputs":[...], "engines": {engine_id: {label, config:[fields]}}}}"""
+    out: dict = {}
+    for stage, engs in _STAGES.items():
+        any_engine = next(iter(engs.values()))
+        out[stage] = {
+            "inputs": list(getattr(any_engine, "inputs", [])),
+            "engines": {
+                eid: {
+                    "label": e.label,
+                    "config": [f.as_dict() for f in e.config_schema()],
+                }
+                for eid, e in engs.items()
+            },
+        }
+    return out
+
+
+# Populate on import so the API and tests see the builtin engines.
+load_builtin()

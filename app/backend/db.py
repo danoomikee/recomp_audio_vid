@@ -1,0 +1,143 @@
+"""SQLite connection, schema, and append-only migrations.
+
+Mirrors Recomposer's db.py conventions: a thread-local connection, WAL mode, and a
+`PRAGMA user_version`-tracked migration list. Phase 0 ships only the generic spine
+tables (media, stage_runs, artifacts, overrides, jobs, app_settings). Per-stage typed
+tables (segments, tokens, shots, characters, ...) are added later as append-only
+migrations when each stage is built.
+"""
+from __future__ import annotations
+
+import os
+import sqlite3
+import threading
+from pathlib import Path
+
+_local = threading.local()
+_db_path = os.environ.get("AVA_DB", str(Path.cwd() / "ava.db"))
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS media (
+    id          INTEGER PRIMARY KEY,
+    path        TEXT    NOT NULL,
+    title       TEXT,
+    duration    REAL,
+    fps         REAL,
+    width       INTEGER,
+    height      INTEGER,
+    status      TEXT    NOT NULL DEFAULT 'new',
+    created_at  TEXT    NOT NULL
+);
+
+-- One row per (media, stage, config_hash). Multiple runs of a stage can coexist;
+-- exactly one is is_active=1 per (media, stage).
+CREATE TABLE IF NOT EXISTS stage_runs (
+    id          INTEGER PRIMARY KEY,
+    media_id    INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
+    stage       TEXT    NOT NULL,
+    engine      TEXT    NOT NULL,
+    config_json TEXT    NOT NULL,
+    config_hash TEXT    NOT NULL,
+    input_hash  TEXT,
+    status      TEXT    NOT NULL DEFAULT 'pending',
+    is_active   INTEGER NOT NULL DEFAULT 0,
+    error       TEXT,
+    created_at  TEXT    NOT NULL,
+    UNIQUE(media_id, stage, config_hash)
+);
+
+-- Immutable machine output for a run, as a JSON payload of {kind, items:[...]}.
+CREATE TABLE IF NOT EXISTS artifacts (
+    id          INTEGER PRIMARY KEY,
+    run_id      INTEGER NOT NULL REFERENCES stage_runs(id) ON DELETE CASCADE,
+    kind        TEXT    NOT NULL,
+    data_json   TEXT    NOT NULL
+);
+
+-- Manual edits layered on top of a stage's active output. Provenance only: on
+-- regeneration of a stage these are cleared (regenerate-forgets-edits, by design).
+CREATE TABLE IF NOT EXISTS overrides (
+    id          INTEGER PRIMARY KEY,
+    media_id    INTEGER NOT NULL REFERENCES media(id) ON DELETE CASCADE,
+    stage       TEXT    NOT NULL,
+    entity_type TEXT    NOT NULL,
+    entity_key  TEXT    NOT NULL,
+    field       TEXT    NOT NULL,
+    value_json  TEXT    NOT NULL,
+    source      TEXT    NOT NULL DEFAULT 'manual',
+    created_at  TEXT    NOT NULL,
+    UNIQUE(media_id, stage, entity_type, entity_key, field)
+);
+
+CREATE TABLE IF NOT EXISTS jobs (
+    id               INTEGER PRIMARY KEY,
+    kind             TEXT    NOT NULL,
+    media_id         INTEGER,
+    run_id           INTEGER,
+    status           TEXT    NOT NULL DEFAULT 'queued',
+    detail           TEXT,
+    progress         REAL    NOT NULL DEFAULT 0,
+    payload          TEXT,
+    error            TEXT,
+    priority         INTEGER NOT NULL DEFAULT 0,
+    cancel_requested INTEGER NOT NULL DEFAULT 0,
+    created_at       TEXT    NOT NULL,
+    updated_at       TEXT    NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS app_settings (
+    key        TEXT PRIMARY KEY,
+    value      TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_runs_media_stage ON stage_runs(media_id, stage);
+CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, priority, id);
+"""
+
+# Append-only. Each entry is (version, sql_or_callable). Phase 0 has none yet.
+MIGRATIONS: list = []
+
+
+def configure(path: str) -> None:
+    """Point the connection at a different DB file (used by tests). Resets any
+    connection cached on the current thread."""
+    global _db_path
+    _db_path = path
+    conn = getattr(_local, "conn", None)
+    if conn is not None:
+        conn.close()
+        _local.conn = None
+
+
+def get_db() -> sqlite3.Connection:
+    conn = getattr(_local, "conn", None)
+    # Reopen if another thread reconfigured the path (keeps per-test temp DBs isolated
+    # even when worker threads cache a connection from a previous test).
+    if conn is not None and getattr(_local, "path", None) != _db_path:
+        conn.close()
+        conn = None
+    if conn is None:
+        conn = sqlite3.connect(_db_path, timeout=30, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.isolation_level = None  # autocommit; keeps cross-thread WAL reads simple
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA foreign_keys=ON")
+        _local.conn = conn
+        _local.path = _db_path
+    return conn
+
+
+def init_db() -> None:
+    db = get_db()
+    db.executescript(SCHEMA)
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    for ver, mig in MIGRATIONS:
+        if ver <= version:
+            continue
+        if callable(mig):
+            mig(db)
+        else:
+            db.executescript(mig)
+        db.execute(f"PRAGMA user_version = {ver}")
+        version = ver
