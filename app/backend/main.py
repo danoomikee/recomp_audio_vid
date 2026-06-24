@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
-from . import cache, db as dbmod, jobs, registry, settings
+from . import cache, db as dbmod, jobs, langreg, registry, settings
 
 
 def _now() -> str:
@@ -45,7 +45,49 @@ def health():
 
 @app.get("/api/stages/schema")
 def stages_schema():
-    return {"stages": registry.schema(), "settings": settings.all_settings(dbmod.get_db())}
+    db = dbmod.get_db()
+    return {
+        "stages": registry.schema(),
+        "settings": settings.all_settings(db),
+        "align_models": langreg.list_models(db),
+    }
+
+
+# --- alignment language registry ----------------------------------------------------
+
+class AlignModelBody(BaseModel):
+    lang_code: str
+    repo: str
+    label: str | None = None
+
+
+@app.get("/api/align-models")
+def list_align_models():
+    return langreg.list_models(dbmod.get_db())
+
+
+@app.post("/api/align-models")
+def add_align_model(body: AlignModelBody):
+    db = dbmod.get_db()
+    langreg.add_model(db, body.lang_code.strip(), body.repo.strip(), body.label)
+    return langreg.list_models(db)
+
+
+@app.delete("/api/align-models/{lang_code}")
+def delete_align_model(lang_code: str):
+    db = dbmod.get_db()
+    langreg.remove_model(db, lang_code)
+    return langreg.list_models(db)
+
+
+@app.post("/api/align-models/{lang_code}/validate")
+def validate_align_model(lang_code: str):
+    """Load the model to confirm it's a working CTC checkpoint (downloads on first use)."""
+    repo = langreg.get_repo(dbmod.get_db(), lang_code)
+    if not repo:
+        raise HTTPException(404, "no model registered for that language")
+    ok, message = langreg.validate_repo(repo)
+    return {"ok": ok, "message": message, "repo": repo}
 
 
 class SettingsBody(BaseModel):

@@ -95,8 +95,27 @@ CREATE INDEX IF NOT EXISTS idx_runs_media_stage ON stage_runs(media_id, stage);
 CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, priority, id);
 """
 
-# Append-only. Each entry is (version, sql_or_callable). Phase 0 has none yet.
-MIGRATIONS: list = []
+def _m1_align_models(db) -> None:
+    """Phase 1: editable per-language wav2vec2 alignment-model registry."""
+    db.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS align_models (
+            lang_code  TEXT PRIMARY KEY,
+            hf_repo_id TEXT NOT NULL,
+            label      TEXT,
+            source     TEXT NOT NULL DEFAULT 'user',
+            created_at TEXT NOT NULL
+        );
+        """
+    )
+    from . import langreg
+    langreg.seed(db)
+
+
+# Append-only. Each entry is (version, sql_or_callable).
+MIGRATIONS: list = [
+    (1, _m1_align_models),
+]
 
 
 def configure(path: str) -> None:

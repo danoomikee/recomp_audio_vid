@@ -26,7 +26,7 @@ def test_schema_exposes_stages_engines_and_settings(client):
     body = client.get("/api/stages/schema").json()
     stages = body["stages"]
     assert "transcribe" in stages and "align" in stages
-    assert set(stages["transcribe"]["engines"]) == {"fake-asr", "fake-asr-2"}
+    assert {"fake-asr", "fake-asr-2"} <= set(stages["transcribe"]["engines"])
     assert stages["align"]["inputs"] == ["transcribe"]
     # config fields are present for the Stage Inspector to render
     keys = {f["key"] for f in stages["transcribe"]["engines"]["fake-asr"]["config"]}

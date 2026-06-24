@@ -6,7 +6,7 @@ dependencies via `engine.inputs`.
 """
 from __future__ import annotations
 
-from .engines import fakes
+from .engines import align_whisperx, fakes, transcribe_fasterwhisper
 from .engines.base import Engine
 
 # stage -> { engine_id -> Engine }
@@ -18,8 +18,9 @@ def register(engine: Engine) -> None:
 
 
 def load_builtin() -> None:
-    for engine in fakes.builtin_engines():
-        register(engine)
+    for module in (fakes, transcribe_fasterwhisper, align_whisperx):
+        for engine in module.builtin_engines():
+            register(engine)
 
 
 def stages() -> list[str]:
@@ -47,6 +48,7 @@ def schema() -> dict:
             "engines": {
                 eid: {
                     "label": e.label,
+                    "available": getattr(e, "available", lambda: True)(),
                     "config": [f.as_dict() for f in e.config_schema()],
                 }
                 for eid, e in engs.items()

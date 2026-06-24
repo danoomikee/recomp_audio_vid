@@ -13,7 +13,7 @@ import hashlib
 import json
 from datetime import datetime, timezone
 
-from . import jobs, registry
+from . import jobs, registry, settings
 from .engines.base import coerce
 
 
@@ -176,6 +176,9 @@ def _run_stage_job(ctx, db, job) -> None:
 
     inputs, _ = gather_inputs(db, run["media_id"], list(getattr(engine, "inputs", [])))
     db.execute("UPDATE stage_runs SET status='running', error=NULL WHERE id=?", (run["id"],))
+    # Engines read device/compute defaults from ctx.settings and the language registry
+    # (and any other DB-backed config) from ctx.db.
+    ctx.settings = settings.all_settings(db)
     try:
         output = engine.run(ctx, dict(media), config, inputs)
     except Exception as exc:
