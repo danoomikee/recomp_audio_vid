@@ -19,6 +19,23 @@ const PALETTE = ["#5b9dff", "#7ee0a8", "#ffcc66", "#ff9d76", "#c792ea", "#66d9d9
 
 const AUDIO_STAGES = ["vad", "transcribe", "align"];
 const VIDEO_STAGES = ["shot", "scene", "person", "face"];
+const SIDEBAR_STORAGE_KEY = "ava.sidebarWidth";
+const DEFAULT_SIDEBAR_WIDTH = 360;
+const SIDEBAR_MIN_WIDTH = 260;
+const SIDEBAR_MAX_WIDTH = 620;
+
+function clampSidebarWidth(width) {
+  const pageMax = Math.max(SIDEBAR_MIN_WIDTH, Math.min(SIDEBAR_MAX_WIDTH, window.innerWidth - 420));
+  return Math.min(Math.max(width, SIDEBAR_MIN_WIDTH), pageMax);
+}
+
+function readSidebarWidth() {
+  try {
+    const saved = Number(window.localStorage.getItem(SIDEBAR_STORAGE_KEY));
+    if (Number.isFinite(saved) && saved > 0) return clampSidebarWidth(saved);
+  } catch (e) {}
+  return clampSidebarWidth(DEFAULT_SIDEBAR_WIDTH);
+}
 
 // --- generic config form from a stage engine's schema -------------------------------
 function ConfigForm({ fields, value, onChange }) {
@@ -61,24 +78,28 @@ function StagePanel({ stage, schema, activeRun, onRun }) {
   const [open, setOpen] = useState(false);
   const eng = engines[engine] || engines[firstAvail];
   const status = activeRun ? activeRun.status : null;
+  const meta = activeRun ? `${activeRun.engine} · run ${activeRun.id}` : (eng ? eng.label : "No engine");
 
   return (
     <div className="stage">
-      <h4>
-        <span>{stage}</span>
+      <div className="stage-head">
+        <div>
+          <div className="stage-title">{stage}</div>
+          <div className="stage-meta" title={meta}>{meta}</div>
+        </div>
         {status && <span className={cls("pill", status)}>{status}</span>}
-      </h4>
-      <div className="row">
-        <select value={engine} onChange={(e) => { setEngine(e.target.value); setCfg({}); }} style={{ flex: 1 }}>
+      </div>
+      <div className="stage-controls">
+        <select value={engine || ""} onChange={(e) => { setEngine(e.target.value); setCfg({}); }}>
           {ids.map((i) => <option key={i} value={i} disabled={!engines[i].available}>
             {engines[i].label}{engines[i].available ? "" : " (not installed)"}
           </option>)}
         </select>
-        <button onClick={() => setOpen(!open)} title="options">⚙</button>
+        <button className="icon-button" onClick={() => setOpen(!open)} title="Options" aria-label={`${stage} options`}>⚙</button>
         <button className="primary" disabled={!eng || !eng.available}
           onClick={() => onRun(stage, engine, cfg)}>Run</button>
       </div>
-      {open && eng && <div style={{ marginTop: 6 }}>
+      {open && eng && <div className="stage-options">
         <ConfigForm fields={eng.config} value={cfg} onChange={setCfg} />
         {eng.inputs && eng.inputs.length > 0 &&
           <div className="muted" style={{ fontSize: 11, marginTop: 6 }}>needs: {eng.inputs.join(", ")}</div>}
@@ -286,6 +307,7 @@ function App() {
   const [toastMsg, setToastMsg] = useState(null);
   const [currentTime, setCurrentTime] = useState(0);
   const [vdur, setVdur] = useState(0);
+  const [sidebarWidth, setSidebarWidth] = useState(readSidebarWidth);
   const videoRef = useRef(null);
   const toast = (m) => { setToastMsg(m); setTimeout(() => setToastMsg(null), 6000); };
 
@@ -306,6 +328,16 @@ function App() {
     return () => clearInterval(t);
   }, [refreshMedia]);
 
+  useEffect(() => {
+    try { window.localStorage.setItem(SIDEBAR_STORAGE_KEY, String(Math.round(sidebarWidth))); } catch (e) {}
+  }, [sidebarWidth]);
+
+  useEffect(() => {
+    const onResize = () => setSidebarWidth((w) => clampSidebarWidth(w));
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
   const addMedia = () => {
     const path = prompt("Absolute path to a video/audio file:");
     if (!path) return;
@@ -317,36 +349,96 @@ function App() {
       .catch((e) => toast(String(e)));
   const seek = (t) => { if (videoRef.current) { videoRef.current.currentTime = t; videoRef.current.play(); } };
   const duration = (media && media.duration) || vdur || 1;
+  const nudgeSidebar = useCallback((delta) => {
+    setSidebarWidth((w) => clampSidebarWidth(w + delta));
+  }, []);
+  const resetSidebar = useCallback(() => {
+    setSidebarWidth(clampSidebarWidth(DEFAULT_SIDEBAR_WIDTH));
+  }, []);
+  const startSidebarResize = useCallback((event) => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    const startX = event.clientX;
+    const startWidth = sidebarWidth;
+    const onMove = (moveEvent) => {
+      setSidebarWidth(clampSidebarWidth(startWidth + moveEvent.clientX - startX));
+    };
+    const onUp = () => {
+      document.body.classList.remove("resizing-sidebar");
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+    document.body.classList.add("resizing-sidebar");
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  }, [sidebarWidth]);
 
   return (
     <div>
       <header>
-        <h1>🎬 Audio-Visual Annotator</h1>
-        <select value={sel || ""} onChange={(e) => setSel(Number(e.target.value))}>
+        <div className="brand">
+          <span className="brand-mark">🎬</span>
+          <h1>Audio-Visual Annotator</h1>
+        </div>
+        <select className="media-picker" value={sel || ""} onChange={(e) => setSel(e.target.value ? Number(e.target.value) : null)}>
           <option value="">— select media —</option>
           {list.map((m) => <option key={m.id} value={m.id}>{m.title || m.path}</option>)}
         </select>
         <button onClick={addMedia}>+ Add media</button>
-        <div style={{ marginLeft: "auto" }} className="muted">
+        <div className="job-status muted">
           {job ? <span><span className="pill running">{job.kind}</span> {job.detail || job.status} {job.progress ? `${Math.round(job.progress * 100)}%` : ""}</span> : "idle"}
         </div>
       </header>
-      <main>
+      <main style={{ "--sidebar-width": `${sidebarWidth}px` }}>
         <div className="sidebar">
           {!schema ? <div style={{ padding: 16 }} className="muted">loading…</div> : !sel ?
-            <div style={{ padding: 16 }} className="muted">Add or select a media item to begin.</div> : (
+            <div className="sidebar-empty">
+              <b>No media selected</b>
+              <div style={{ marginTop: 4 }}>Choose a file to show the pipeline.</div>
+            </div> : (
               <div>
-                <div style={{ padding: "10px 12px", fontSize: 12, letterSpacing: ".5px" }} className="muted">AUDIO PIPELINE</div>
-                {AUDIO_STAGES.map((s) => <StagePanel key={s} stage={s} schema={schema.stages[s]}
-                  activeRun={media && media.stages && media.stages[s]} onRun={runStage} />)}
-                <div style={{ padding: "10px 12px", fontSize: 12, letterSpacing: ".5px" }} className="muted">VIDEO PIPELINE</div>
-                {VIDEO_STAGES.map((s) => <StagePanel key={s} stage={s} schema={schema.stages[s]}
-                  activeRun={media && media.stages && media.stages[s]} onRun={runStage} />)}
+                <div className="pipeline-heading"><b>Audio</b><span>{AUDIO_STAGES.length} stages</span></div>
+                <div className="stage-list">
+                  {AUDIO_STAGES.map((s) => <StagePanel key={s} stage={s} schema={schema.stages[s]}
+                    activeRun={media && media.stages && media.stages[s]} onRun={runStage} />)}
+                </div>
+                <div className="pipeline-heading"><b>Video</b><span>{VIDEO_STAGES.length} stages</span></div>
+                <div className="stage-list">
+                  {VIDEO_STAGES.map((s) => <StagePanel key={s} stage={s} schema={schema.stages[s]}
+                    activeRun={media && media.stages && media.stages[s]} onRun={runStage} />)}
+                </div>
               </div>
             )}
         </div>
+        <div
+          className="sidebar-resizer"
+          role="separator"
+          aria-label="Resize sidebar"
+          aria-orientation="vertical"
+          aria-valuemin={SIDEBAR_MIN_WIDTH}
+          aria-valuemax={SIDEBAR_MAX_WIDTH}
+          aria-valuenow={Math.round(sidebarWidth)}
+          tabIndex="0"
+          title="Drag to resize. Double-click to reset."
+          onPointerDown={startSidebarResize}
+          onDoubleClick={resetSidebar}
+          onKeyDown={(e) => {
+            if (e.key === "ArrowLeft") { e.preventDefault(); nudgeSidebar(-24); }
+            if (e.key === "ArrowRight") { e.preventDefault(); nudgeSidebar(24); }
+            if (e.key === "Home") { e.preventDefault(); setSidebarWidth(SIDEBAR_MIN_WIDTH); }
+            if (e.key === "End") { e.preventDefault(); setSidebarWidth(clampSidebarWidth(SIDEBAR_MAX_WIDTH)); }
+          }}
+        />
         <div className="content">
-          {!sel ? <p className="muted">Nothing selected.</p> : (
+          {!sel ? (
+            <div className="empty-state">
+              <div style={{ textAlign: "center" }}>
+                <b>No media selected</b>
+                <div style={{ margin: "6px 0 12px" }}>Add or select a media item.</div>
+                <button className="primary" onClick={addMedia}>+ Add media</button>
+              </div>
+            </div>
+          ) : (
             <div>
               <video ref={videoRef} src={`/api/media/${sel}/file`} controls
                 onLoadedMetadata={(e) => setVdur(e.target.duration)}

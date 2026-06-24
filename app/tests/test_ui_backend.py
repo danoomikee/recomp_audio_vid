@@ -32,4 +32,14 @@ def test_frontend_shell_served(client):
     r = client.get("/")
     assert r.status_code == 200
     assert "Audio-Visual Annotator" in r.text
-    assert client.get("/ui.jsx").status_code == 200
+    assert "unpkg.com" not in r.text
+    assert "/vendor/react.production.min.js" in r.text
+    assert "/vendor/react-dom.production.min.js" in r.text
+    assert "/vendor/babel.min.js" in r.text
+    ui = client.get("/ui.jsx")
+    assert ui.status_code == 200
+    assert "sidebar-resizer" in ui.text
+    assert "ava.sidebarWidth" in ui.text
+    assert client.get("/vendor/react.production.min.js").status_code == 200
+    assert client.get("/vendor/react-dom.production.min.js").status_code == 200
+    assert client.get("/vendor/babel.min.js").status_code == 200
