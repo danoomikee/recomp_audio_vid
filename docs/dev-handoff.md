@@ -13,8 +13,11 @@ conventions, the exact stage contracts, and what Phase 3+ needs. Plan of record 
 | 0 | Backend spine: registry, jobs, cache/provenance, settings | done |
 | 1 | Audio MVP: `vad → transcribe → align`, editable HF language registry, subtitle-import | done, validated on real media |
 | 2 | Descript editor core: editable word document, EDL walk, ffmpeg export | done, real export round-trip green |
+| 3 | Video pipeline: **`shot` stage (PySceneDetect) — done**; `scene`/`person`/`face`/`character` next | in progress |
 
-- **Tests:** `29 passing` (run `python -m pytest app/tests -q`). No model downloads (fakes).
+- **Tests:** `33 passing` (run `python -m pytest app/tests -q`). No model downloads (fakes);
+  the one real-video test is gated on ffmpeg+scenedetect and runs PySceneDetect on a generated
+  hard-cut clip.
 - **Git:** clean history, ~8 commits, branch `main`. ffmpeg + ffprobe present at `C:\ffmpeg\bin`.
 - **Validated live** (see [TerminalOutput.md](TerminalOutput.md)): WhisperX pipeline fixed
   hallucination/mega-segments; **~5× real-time on CPU** (base model, 3:45 clip = 45s);
@@ -44,10 +47,12 @@ backend/
     subtitle_import.py       transcribe engine: manual .srt/.vtt -> segments
     alignment_core.py        vendored whisperX CTC DP (get_trellis/backtrack/merge/interp)
     align_whisperx.py        align engine: faithful port of whisperX align()
+    shot_pyscenedetect.py    shot stage: PySceneDetect content/adaptive (Phase 3)
 scripts/
   smoke_audio.py   live: vad->transcribe->align (or --subtitle) on real media
   smoke_edit.py    live: edit transcript (fillers/gaps/drop) -> ffmpeg export
-tests/             29 tests; conftest.py uses temp DB + AVA_NO_WORKER, drains via /api/jobs/run
+  smoke_video.py   live: shot detection on real video                          (Phase 3)
+tests/             33 tests; conftest.py uses temp DB + AVA_NO_WORKER, drains via /api/jobs/run
 ```
 
 WhisperX is cloned for reference in the session scratchpad (not in repo); re-clone if needed:
@@ -115,7 +120,7 @@ artifacts. Design decisions already locked from research (roadmap §5, §8):
 
 | Stage (new) | Engine / tools | inputs | Emits |
 |---|---|---|---|
-| `shot` (C1) | PySceneDetect (Content/Adaptive); sample 3–5 fps, downscale | [] | shot boundaries `{id,idx,start,end}` |
+| `shot` (C1) ✅ | PySceneDetect (content/adaptive) `pyscenedetect`; auto-downscale + min-shot + frame-skip levers; `fake-shots` stub for tests | [] | `{kind:"shots", items:[{id,idx,start,end,start_frame,end_frame}], duration, fps}` |
 | `scene` (C2) | cluster shots → scenes via CLIP/background embedding + recurring face; Places365 per-shot tag | ["shot"] | scenes grouping shots (podcast back-and-forth = one scene) |
 | `person` (C3) | YOLO11n + ByteTrack | ["shot"] | per-shot person tracks + body boxes |
 | `face` (C4) | InsightFace `buffalo_l` (ONNX/int8, has gender-age head); cosine cast-clustering, near-threshold → review flag | ["person","shot"] | face tracks + embeddings + gender |
@@ -140,8 +145,9 @@ InsightFace buffalo packs = non-commercial research; both fine for personal/non-
 the **character profiler typed tables** (it's the queryable, correctable cast list), mirroring
 how `document`/`tokens` is typed. Add via migration `_m3+`.
 
-**Suggested first slice:** `shot` stage (PySceneDetect) end-to-end with a `smoke_video.py`,
-then `person`+`face`, then `scene` grouping, then the `character` profiler + review.
+**Progress:** `shot` stage shipped (`pyscenedetect` engine + `fake-shots` stub + `smoke_video.py`
++ gated real roundtrip test). **Next slice:** `person`+`face` tracks, then `scene` grouping
+(cluster shots), then the `character` profiler + review UI.
 
 ---
 
@@ -168,6 +174,8 @@ python app/run.py                                  # FastAPI on :8077 (worker au
 python app/scripts/smoke_audio.py "CLIP" --model base
 python app/scripts/smoke_edit.py "CLIP" --model base --drop someword
 python app/scripts/smoke_audio.py "AUDIO" --subtitle file.srt --language am   # Amharic path
+python app/scripts/smoke_video.py "CLIP.mp4"                                  # shot detection
+python app/scripts/smoke_video.py "CLIP.mp4" --detector adaptive --threshold 3
 ```
 
 UI does not exist yet (backend-first by owner's choice). The `registry.schema()` endpoint

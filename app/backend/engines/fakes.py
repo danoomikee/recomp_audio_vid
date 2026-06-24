@@ -55,6 +55,38 @@ class _FakeASR:
         return {"kind": "segments", "items": items}
 
 
+class _FakeShots:
+    """Splits a media's duration into evenly spaced 'shots' (no video decode).
+
+    Stand-in for PySceneDetect so the video pipeline's spine + downstream scene grouping
+    are testable without a real file. Emits the same contract as the real shot engine.
+    """
+
+    id = "fake-shots"
+    stage = "shot"
+    label = "Fake shots (even split)"
+    inputs: list = []
+
+    def config_schema(self) -> list[Field]:
+        return [
+            Field("shot_len", "Shot length (s)", "float", 4.0, min=0.5, max=60.0,
+                  help="Synthetic shot duration; small values surface boundary handling."),
+        ]
+
+    def run(self, ctx, media: dict, config: dict, inputs: dict) -> dict:
+        duration = float(media.get("duration") or 30.0)
+        shot_len = max(0.5, float(config.get("shot_len", 4.0)))
+        n = max(1, int(duration // shot_len) + (1 if duration % shot_len else 0))
+        items = []
+        for i in range(n):
+            start = round(i * shot_len, 3)
+            end = round(min((i + 1) * shot_len, duration), 3)
+            ctx.report(f"shot {i + 1}/{n}", (i + 1) / n)
+            ctx.check_cancel()
+            items.append({"id": f"shot-{i}", "type": "shot", "idx": i, "start": start, "end": end})
+        return {"kind": "shots", "items": items, "duration": round(duration, 3)}
+
+
 class _FakeAligner:
     """Expands each transcribe segment into evenly spaced word tokens."""
 
@@ -100,4 +132,5 @@ def builtin_engines() -> list:
         _FakeASR("fake-asr", "Fake ASR (3 words/seg)", words_per_segment=3),
         _FakeASR("fake-asr-2", "Fake ASR alt (5 words/seg)", words_per_segment=5),
         _FakeAligner(),
+        _FakeShots(),
     ]
