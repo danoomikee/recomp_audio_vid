@@ -21,5 +21,5 @@ def _lan_ip() -> str:
 
 if __name__ == "__main__":
     port = 8077
-    print(f"Audio-Visual Annotator → http://{_lan_ip()}:{port}  (local: http://127.0.0.1:{port})")
+    print(f"Audio-Visual Annotator -> http://{_lan_ip()}:{port}  (local: http://127.0.0.1:{port})")
     uvicorn.run(app, host="0.0.0.0", port=port)

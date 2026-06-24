@@ -13,11 +13,16 @@ import json
 import os
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from . import cache, db as dbmod, document, export, jobs, langreg, profile, registry, settings
+
+FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
 
 
 def _now() -> str:
@@ -150,6 +155,18 @@ def get_media(media_id: int):
         run = cache.active_run(db, media_id, stage)
         out["stages"][stage] = _run_dict(run) if run else None
     return out
+
+
+@app.get("/api/media/{media_id}/file")
+def media_file(media_id: int):
+    """Stream the source media to the browser player (FileResponse honours Range/seek)."""
+    db = dbmod.get_db()
+    row = db.execute("SELECT path FROM media WHERE id=?", (media_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "media not found")
+    if not os.path.exists(row["path"]):
+        raise HTTPException(404, f"file missing on disk: {row['path']}")
+    return FileResponse(row["path"])
 
 
 # --- stage runs ---------------------------------------------------------------------
@@ -390,7 +407,24 @@ def list_jobs():
     return [dict(r) for r in rows]
 
 
+@app.get("/api/jobs/{job_id}")
+def get_job(job_id: int):
+    db = dbmod.get_db()
+    row = db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "job not found")
+    return dict(row)
+
+
 @app.post("/api/jobs/run")
 def drain_jobs():
     """Synchronously drain the queue. Convenience for tests / no-worker mode."""
     return {"processed": jobs.run_all(dbmod.get_db())}
+
+
+# --- static frontend (mounted last so /api/* and /docs win) -------------------------
+
+export.EXPORT_DIR.mkdir(parents=True, exist_ok=True)
+app.mount("/exports", StaticFiles(directory=str(export.EXPORT_DIR)), name="exports")
+if FRONTEND_DIR.exists():
+    app.mount("/", StaticFiles(directory=str(FRONTEND_DIR), html=True), name="frontend")

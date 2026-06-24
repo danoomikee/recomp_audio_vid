@@ -27,3 +27,9 @@ media_store/
 # OS
 .DS_Store
 Thumbs.db
+
+# Exports + downloaded model weights
+exports/
+*.pt
+*.pth
+*.pth.tar

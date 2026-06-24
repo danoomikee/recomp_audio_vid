@@ -13,7 +13,8 @@ conventions, the exact stage contracts, and what Phase 3+ needs. Plan of record 
 | 0 | Backend spine: registry, jobs, cache/provenance, settings | done |
 | 1 | Audio MVP: `vad → transcribe → align`, editable HF language registry, subtitle-import | done, validated on real media |
 | 2 | Descript editor core: editable word document, EDL walk, ffmpeg export | done, real export round-trip green |
-| 3 | Video pipeline: `shot`→`scene`→`person`→`face`→`character` profiler — **all built, fakes-tested** | done (live model runs pending owner) |
+| 3 | Video pipeline: `shot`→`scene`→`person`→`face`→`character` profiler — **all built, fakes-tested** | done; live model runs validated by owner |
+| D | **Web UI** (`app/frontend/`): Stage Inspector (run any engine+config) · video player · Descript transcript editor · cast review · scene/shot timeline | v1 built; owner browser-testing |
 
 - **Tests:** `63 passing` (run `python -m pytest app/tests -q`). No model downloads (fakes);
   real-video tests are gated on ffmpeg+scenedetect (PySceneDetect on a generated hard-cut clip,
@@ -40,7 +41,7 @@ backend/
   export.py      ffmpeg trim+concat over the EDL; 'export' job handler              (Phase 2)
   profile.py     character profiler: aggregate face run -> characters/spans; edit/merge/reassign (Phase 3)
   subtitles.py   .srt/.vtt parser
-  main.py        FastAPI: all routes
+  main.py        FastAPI: all routes + serves frontend/ + /api/media/{id}/file + /exports  (Phase D)
   engines/
     base.py                  Engine Protocol + Field config-schema primitives
     fakes.py                 stub engines incl. fake-shots/scenes/person/face (tests, UI dev)
@@ -60,8 +61,11 @@ scripts/
   smoke_audio.py   live: vad->transcribe->align (or --subtitle) on real media
   smoke_edit.py    live: edit transcript (fillers/gaps/drop) -> ffmpeg export
   smoke_video.py   live: shot->scene->person->face->profile on real video         (Phase 3)
-tests/             63 tests; conftest.py uses temp DB + AVA_NO_WORKER, drains via /api/jobs/run
-                   test_video_core.py (pure), test_video_pipeline.py (scene/face/profiler+spine)
+frontend/          Phase D web UI (no build step): index.html (React+Babel via CDN) + ui.jsx
+                   (Stage Inspector · video player · transcript editor · cast review · timeline)
+tests/             75 tests; conftest.py uses temp DB + AVA_NO_WORKER, drains via /api/jobs/run
+                   test_video_core.py (pure), test_video_pipeline.py (scene/face/profiler+spine),
+                   test_ui_backend.py (media file / job / static serving)
 ```
 
 WhisperX is cloned for reference in the session scratchpad (not in repo); re-clone if needed:
@@ -246,8 +250,8 @@ arxiv.org/abs/2205.08249 ; BaSSL — arxiv.org/abs/2201.05277.
 ## 7. Quick commands
 
 ```
-python -m pytest app/tests -q                      # 65 tests, no downloads
-python app/run.py                                  # FastAPI on :8077 (worker auto-starts)
+python -m pytest app/tests -q                      # 75 tests, no downloads
+python app/run.py                                  # FastAPI + web UI on :8077 (open in browser)
 python app/scripts/smoke_audio.py "CLIP" --model base
 python app/scripts/smoke_edit.py "CLIP" --model base --drop someword
 python app/scripts/smoke_audio.py "AUDIO" --subtitle file.srt --language am   # Amharic path
@@ -262,5 +266,11 @@ python app/scripts/smoke_video.py "CLIP.mp4"                                  # 
 python app/scripts/smoke_video.py "CLIP.mp4" --detector adaptive --threshold 3
 ```
 
-UI does not exist yet (backend-first by owner's choice). The `registry.schema()` endpoint
-(`GET /api/stages/schema`) is already the contract a future Stage Inspector UI will render.
+**Phase D web UI** lives in `app/frontend/` (served by `main.py` at `/`). No build step — a
+single `ui.jsx` transformed in-browser by Babel standalone (React via CDN; needs internet on
+first load). It renders the Stage Inspector from `GET /api/stages/schema` (every stage's
+engines + config fields → run buttons), a video player, the Descript transcript editor
+(`/document/*` + export to `/exports/`), the cast review (`/profile/*`: rename/gender/merge),
+and a scene/shot timeline (seek + force-`num_scenes` re-group). Run `python app/run.py` and
+open the printed URL. Next: harden per owner's visual feedback; CVAT-style box overlays + face
+thumbnails + scene-boundary editing are the obvious follow-ups.
